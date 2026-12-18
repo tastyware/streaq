@@ -864,7 +864,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             "t": tries,
             "w": self.id,
         }
-        raw = await self.serialize(data)
+        raw = await self._serialize_failure(data)
         previous = await self.serialize(args) if child and args is not None else None
         self.counters[reason] += 1
         # fallbacks handle the failure, so there's nothing to park
@@ -966,7 +966,22 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 "t": tries,
                 "w": self.id,
             }
-            result = await self.serialize(data)
+            try:
+                result = await self.serialize(data)
+            except StreaqError as e:
+                logger.exception(f"task {fn_name} ☒ {task_id} returned a bad value")
+                return await self.fail_task(
+                    msg,
+                    e,
+                    tries,
+                    created_time,
+                    start_time=start_time,
+                    fn_name=fn_name,
+                    ttl=ttl,
+                    child=child,
+                    args=args,
+                    fails_over=fails_over,
+                )
 
             async with self.redis.pipeline(transaction=True) as pipe:
                 self._release_task(pipe, msg)
@@ -1867,6 +1882,22 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 raise StreaqError("Can't sign non-binary data from serializer!")
             serialized += hmac.digest(self.signing_secret, serialized, "sha256")
         return serialized
+
+    async def _serialize_failure(self, data: dict[str, Any]) -> str | bytes:
+        """
+        Serialize a failed task's result, replacing the exception if the serializer
+        can't handle it.
+        """
+        try:
+            return await self.serialize(data)
+        except StreaqError:
+            message = f"Failed to serialize exception: {data['r']!r}"
+            logger.warning(message)
+        try:
+            return await self.serialize({**data, "r": StreaqError(message)})
+        except StreaqError:
+            # some serializers, like JSON, don't support exceptions at all
+            return await self.serialize({**data, "r": message})
 
     async def deserialize(self, data: Any) -> Any:
         """

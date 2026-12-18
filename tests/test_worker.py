@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -101,6 +102,52 @@ async def test_bad_deserializer(redis_url: str):
         task = await foobar.enqueue()
         with pytest.raises(StreaqError):
             await task.result(3)
+
+
+async def test_unserializable_result(worker: Worker[None]):
+    @worker.task
+    async def bad_result() -> Any:
+        return Lock()
+
+    @worker.task
+    async def bad_exception() -> None:
+        raise ValueError(Lock())
+
+    @worker.task
+    async def foobar() -> bool:
+        return True
+
+    async with run_worker(worker):
+        for registered in (bad_result, bad_exception):
+            task = await registered.enqueue()
+            res = await task.result(3)
+            assert not res.success and isinstance(res.exception, StreaqError)
+        # the worker should still be running
+        task = await foobar.enqueue()
+        assert (await task.result(3)).success
+
+
+async def test_serializer_without_exception_support(redis_url: str):
+    worker = Worker(
+        redis_url=redis_url,
+        serializer=json.dumps,
+        deserializer=json.loads,
+        queue_name=uuid4().hex,
+    )
+
+    @worker.task
+    async def foobar(fail: bool) -> bool:
+        if fail:
+            raise ValueError("That didn't work!")
+        return True
+
+    async with run_worker(worker):
+        task = await foobar.enqueue(True)
+        res = await task.result(3)
+        assert not res.success and "That didn't work!" in str(res.exception)
+        # the worker should still be running
+        task = await foobar.enqueue(False)
+        assert (await task.result(3)).success
 
 
 async def test_custom_serializer(worker: Worker[None]):
