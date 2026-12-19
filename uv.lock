@@ -435,10 +435,12 @@ toml = [
 ]
 
 [[package]]
-name = "crontab"
-version = "1.0.5"
+name = "cronsim"
+version = "2.9"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d6/36/a255b6f5a2e22df03fd2b2f3088974b44b8c9e9407e26b44742cb7cfbf5b/crontab-1.0.5.tar.gz", hash = "sha256:f80e01b4f07219763a9869f926dd17147278e7965a928089bca6d3dc80ae46d5", size = 21963, upload-time = "2025-07-09T17:09:38.264Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/84/8e/954a8bfd82ce74157bbcf9f5510152f0f3d3927eed7923e016b97eee6099/cronsim-2.9-py3-none-any.whl", hash = "sha256:fcee664c9a206ac06913d8fc4b41b5fc1bd9c38b8242b0d5cb14d21f142b8bda", size = 14605, upload-time = "2026-11-23T08:30:36.143Z" },
+]
 
 [[package]]
 name = "deprecated"
@@ -1386,7 +1388,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anyio" },
     { name = "coredis" },
-    { name = "crontab" },
+    { name = "cronsim" },
     { name = "typer" },
     { name = "watchfiles" },
 ]
@@ -1421,7 +1423,7 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.15.0" },
     { name = "coredis", specifier = ">=6.9.0" },
-    { name = "crontab", specifier = ">=1.0.5" },
+    { name = "cronsim", specifier = ">=2.9" },
     { name = "fastapi", marker = "extra == 'web'", specifier = ">=0.117.1" },
     { name = "jinja2", marker = "extra == 'web'", specifier = ">=3.1.6" },
     { name = "pydantic", marker = "extra == 'web'", specifier = ">=2.12.0" },

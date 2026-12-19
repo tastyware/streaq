@@ -46,7 +46,7 @@ from coredis.commands import CommandRequest
 from coredis.connection import TCPLocation
 from coredis.exceptions import RedisError, StreamConsumerGroupError
 from coredis.response.types import ScoredMember
-from crontab import CronTab
+from cronsim import CronSim
 
 from streaq import logger
 from streaq.constants import (
@@ -1402,7 +1402,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         return sum([await c for c in commands])
 
     def _next_datetime(self, tab: str) -> datetime:
-        return CronTab(tab).next(now=datetime.now(self.tz), return_datetime=True)  # type: ignore
+        return next(CronSim(tab, datetime.now(self.tz)))
 
     def next_run(self, tab: str) -> int:
         """
