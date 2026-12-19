@@ -124,7 +124,6 @@ redis.register_function('claim_task', function(keys, argv)
   local stream_key = keys[1]
   local running_set = keys[2]
   local retry_key = keys[3]
-  local abort_set = keys[4]
 
   local group_name = argv[1]
   local consumer = argv[2]
@@ -134,7 +133,7 @@ redis.register_function('claim_task', function(keys, argv)
   if #redis.call('xpending', stream_key, group_name, message_id, message_id, 1, consumer) > 0 then
     redis.call('xclaim', stream_key, group_name, consumer, 0, message_id, 'justid')
     redis.call('sadd', running_set, task_id)
-    return { redis.call('incr', retry_key), redis.call('srem', abort_set, task_id) }
+    return redis.call('incr', retry_key)
   end
 end)
 

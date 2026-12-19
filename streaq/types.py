@@ -266,12 +266,11 @@ class Streaq(Library[str]):
         stream_key: KeyT,
         running_set: KeyT,
         retry_key: KeyT,
-        abort_set: KeyT,
         group_name: str,
         consumer: str,
         message_id: str,
         task_id: str,
-    ) -> CommandRequest[list[int] | None]: ...
+    ) -> CommandRequest[int | None]: ...
 
     @ffi
     def schedule_cron_job(
