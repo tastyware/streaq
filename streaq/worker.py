@@ -7,10 +7,16 @@ import pickle
 import signal
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    suppress,
+)
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
+from itertools import count
 from textwrap import shorten
 from typing import Any, Generic, Literal, Self, cast, overload
 from uuid import NAMESPACE_OID, uuid4, uuid5
@@ -26,6 +32,7 @@ from anyio import (
     fail_after,
     gather,
     get_cancelled_exc_class,
+    move_on_after,
     open_signal_receiver,
     run,
     sleep,
@@ -115,6 +122,7 @@ async def _lifespan() -> AsyncGenerator[Any]:
 async def _placeholder() -> None: ...
 
 
+_FAR_FUTURE_MS = int(1e14)  # Nov 16, 5138
 _worker_context = ContextVar[Any]("_worker_context")
 
 
@@ -271,7 +279,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._async_serializer = inspect.iscoroutinefunction(serializer)
         self._async_deserializer = inspect.iscoroutinefunction(deserializer)
         self._count = 0
-        self._stream_empty = False
+        self._stream_empty_until = 0
         # precalculate Redis prefixes
         major_version = VERSION.split(".")[0]
         self._prefix = REDIS_PREFIX + f"v{major_version}:" + self.queue_name
@@ -296,7 +304,10 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._running_set = self._prefix + REDIS_RUNNING_SET
         self._depends_set = self._prefix + REDIS_DEPENDS_SET
         self._supports_max_count = False
-        self._streams = {self._stream_key + p: ">" for p in self.priorities}
+        self._stream_priorities = {self._stream_key + p: p for p in self.priorities}
+        self._streams = dict.fromkeys(
+            (self._schedule_key, *self._stream_priorities), ">"
+        )
         self._filter: AsyncRegisteredTask[..., list[Any]] = AsyncRegisteredTask(
             fn=partial(_filter, self),
             fn_name=UTILITIES_FILTER,
@@ -568,9 +579,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             tasks: list[Task[Any, Any]] = []
             async with self.redis.pipeline(transaction=False) as pipe:
                 # create consumer group if it doesn't exist
-                Streaq(pipe).create_groups(
-                    REDIS_GROUP, self._schedule_key, *self._streams
-                )
+                Streaq(pipe).create_groups(REDIS_GROUP, *self._streams)
                 # initial cron schedules
                 for cj in self.registry.values():
                     if not cj.crontab:
@@ -591,22 +600,24 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 max_buffer_size=self.prefetch
             )
 
-            # start tasks
             try:
                 async with create_task_group() as tg:
                     # register signal handler
                     tg.start_soon(self.signal_handler, tg.cancel_scope)
                     scope = CancelScope(shield=True)
-                    tg.start_soon(self.renew_idle_timeouts, scope)
+                    tg.start_soon(self.housekeeping, scope)
                     limiter = await tg.start(
                         self.run_consumers, receive, scope, tg.cancel_scope
                     )
                     tg.start_soon(self.listen_for_aborts)
-                    tg.start_soon(self.schedule_delayed_tasks)
+                    tg.start_soon(self.poll_cron_jobs)
                     tg.start_soon(self.producer, send, limiter, tg.cancel_scope)
                     task_status.started()
                     self._running = True
             finally:
+                with move_on_after(3, shield=True), suppress(RedisError):
+                    # try to wake another worker to rediscover the next deadline
+                    await self.redis.xadd(self._schedule_key, {"timestamp": 0})
                 run_time = to_ms(current_time() - start_time)
                 logger.info(f"shutdown {self!s} after {run_time}ms")
 
@@ -631,7 +642,11 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
 
                 self._count -= 1
                 # wrap things up if we burstin'
-                if self.burst and self._stream_empty and self._count == 0:
+                if (
+                    self.burst
+                    and self._count == 0
+                    and now_ms() < self._stream_empty_until
+                ):
                     scope.cancel("No tasks left for worker with --burst")
                     return
 
@@ -658,18 +673,16 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # don't cancel renewal task until consumers finish
             renew_scope.cancel()
 
-    async def renew_idle_timeouts(self, scope: CancelScope) -> None:
+    async def housekeeping(self, scope: CancelScope) -> None:
         """
-        Periodically renew idle timeout for running tasks.
-
-        This allows the queue to be resilient to sudden shutdowns. Additionally marks
-        worker as healthy.
+        Periodically renew idle timeout for running tasks, mark this worker healthy, and
+        recover overdue tasks if another worker exits.
         """
         timeout = self.idle_timeout / 1000 * 0.9  # 10% buffer
         health_key = f"{self._prefix}{REDIS_HEALTH}:{self.id}"
         # prevent cancellation until consumers finish
         with scope:
-            while True:
+            for i in count():
                 async with self.redis.pipeline(transaction=False) as pipe:
                     pipe.set(health_key, str(self), px=self.idle_timeout)
                     now = now_ms()
@@ -683,6 +696,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                                 0,
                                 tasks,
                                 justid=True,
+                            )
+                    if i:  # producer already does this on startup
+                        lib = Streaq(pipe)
+                        for stream, priority in self._stream_priorities.items():
+                            lib.publish_delayed_tasks(
+                                self._queue_key + priority, stream, now
                             )
                     expired = [
                         pipe.zrange(
@@ -706,33 +725,32 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 await sleep(timeout)
 
     async def _read_streams_legacy(
-        self, count: int, block: bool = False
+        self, count: int, block: int | None = None
     ) -> Entries:  # pragma: gated cover[xreadgroup-no-max-count]
-        if block:
+        if block is not None:
             return await self.redis.xreadgroup(
                 REDIS_GROUP,
                 self.id,
                 self._streams,
-                block=self.idle_timeout,
+                block=block,
                 count=count,
             )
         return await self._lib.read_streams(
-            self._stream_key,
             REDIS_GROUP,
             self.id,
             count,
             self.idle_timeout,
-            *self.priorities,
+            *self._streams,
         ).transform(ReadStreamsCallback())
 
     async def _read_streams_max_count(
-        self, count: int, block: bool = False
+        self, count: int, block: int | None = None
     ) -> Entries:  # pragma: gated cover[xreadgroup-max-count]
         return await self.redis.xreadgroup(
             REDIS_GROUP,
             self.id,
             self._streams,
-            block=self.idle_timeout if block else None,
+            block=block,
             claim=self.idle_timeout,
             max_count=count,
         )
@@ -744,9 +762,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         scope: CancelScope,
     ) -> None:
         """
-        Listen for new or stale tasks from the stream and add them to the queue.
+        Listen for new or stale tasks from the stream and add them to the queue; listen
+        for ready scheduled tasks and move them from the delayed to the live queue.
         """
-        stream_priorities = {self._stream_key + p: p for p in self.priorities}
         if self._supports_max_count:  # pragma: gated cover[xreadgroup-max-count]
             reader = self._read_streams_max_count
             probe_first = self.burst
@@ -755,35 +773,57 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             probe_first = True
 
         with queue:
+            deadline = 0
             while True:
-                # calculate how many messages to fetch to fill the buffer
+                # move all ready tasks from delayed to live queue
+                while (remaining := deadline - now_ms()) <= 0:
+                    deadline = await self._promote_delayed_tasks()
+
                 if (count := self.prefetch - self._count) <= 0:
-                    # acquire and release immediately, triggers when a task finishes
-                    async with limiter:
-                        count = self.prefetch - self._count
-                # fetch new messages
-                if count > 0:
-                    # non-blocking first
-                    entries = await reader(count) if probe_first else None
+                    # wait for a consumer to finish or the next deadline to arrive
+                    with move_on_after(min(self.idle_timeout, remaining) / 1000):
+                        async with limiter:
+                            pass
+                    continue  # refresh deadline
+
+                entries = await reader(count) if probe_first else None
+                if not entries:
+                    if probe_first:
+                        remaining = deadline - now_ms()
+                        if self.burst and self._count == 0 and remaining > 0:
+                            scope.cancel("No tasks left for worker with --burst")
+                            return
+                        self._stream_empty_until = deadline
+                    if remaining > 0:
+                        block = min(self.idle_timeout, remaining)
+                        entries = await reader(count, block=block)
                     if not entries:
-                        if probe_first:
-                            # wrap things up if we burstin'
-                            if self.burst and self._count == 0:
-                                scope.cancel("No tasks left for worker with --burst")
-                                return
-                            self._stream_empty = True
-                        # again, but blocking this time
-                        entries = await reader(count, block=True)
-                    self._stream_empty = not entries
-                    if entries:
-                        for stream, msgs in entries.items():
-                            priority = stream_priorities[stream]
-                            self._count += len(msgs)
-                            for msg_id, msg, _, _ in msgs:
-                                # this will succeed since we manually compute quantity
-                                msg["message_id"] = msg_id
-                                msg["priority"] = priority
-                                queue.send_nowait(msg)  # type: ignore
+                        continue  # refresh deadline
+
+                self._stream_empty_until = 0
+                # check if scheduling notifications have updated our deadline
+                if scheduled := entries.pop(self._schedule_key, None):
+                    ids: list[str | bytes] = []
+                    for m in scheduled:
+                        if (ts := int(m.field_values["timestamp"])) < deadline:
+                            deadline = ts
+                        ids.append(m.identifier)
+                    if (
+                        self._supports_max_count
+                    ):  # pragma: gated cover[xreadgroup-max-count]
+                        await self.redis.xackdel(self._schedule_key, REDIS_GROUP, ids)
+                    else:  # pragma: gated cover[xreadgroup-no-max-count]
+                        async with self.redis.pipeline(transaction=False) as pipe:
+                            pipe.xack(self._schedule_key, REDIS_GROUP, ids)
+                            pipe.xdel(self._schedule_key, ids)
+                # start up tasks we fetched!
+                for stream, msgs in entries.items():
+                    priority = self._stream_priorities[stream]
+                    self._count += len(msgs)
+                    for msg_id, msg, _, _ in msgs:
+                        msg["message_id"] = msg_id
+                        msg["priority"] = priority
+                        queue.send_nowait(msg)  # type: ignore
 
     async def listen_for_aborts(self) -> None:
         """
@@ -831,29 +871,32 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         ts - now_ms() + to_ms(expire) if expire else 0,
                     )
 
-    async def schedule_delayed_tasks(self) -> None:
+    async def poll_cron_jobs(self) -> None:
         """
-        Schedule delayed tasks and cron jobs.
+        Poll for cron jobs that need their next run scheduled.
         """
-        while True:
-            start_time = current_time()
-            async with self.redis.pipeline(transaction=False) as pipe:
-                now = now_ms()
-                lib = Streaq(pipe)
-                deadlines = [
-                    lib.publish_delayed_tasks(
-                        self._queue_key + priority, self._stream_key + priority, now
-                    )
-                    for priority in self.priorities
-                ]
-                cron_jobs = pipe.zrange(
-                    self._cron_schedule_key, 0, now, sortby=PureToken.BYSCORE
-                )
-            if ready := await cron_jobs:
+        while start_time := current_time():
+            ready = await self.redis.zrange(
+                self._cron_schedule_key, 0, now_ms(), sortby=PureToken.BYSCORE
+            )
+            if ready:
                 await self.schedule_cron_jobs(ready)
-            # don't wait if a batch is overdue
-            if all(ts is None or ts > now for ts in [await d for d in deadlines]):
-                await sleep(max(0, 0.5 - current_time() + start_time))
+            await sleep(max(0, 0.5 - current_time() + start_time))
+
+    async def _promote_delayed_tasks(self) -> int:
+        now = now_ms()
+        async with self.redis.pipeline(transaction=False) as pipe:
+            lib = Streaq(pipe)
+            deadlines = [
+                lib.publish_delayed_tasks(
+                    self._queue_key + priority, self._stream_key + priority, now
+                )
+                for priority in self.priorities
+            ]
+        return min(
+            [ts for d in deadlines if (ts := await d) is not None],
+            default=_FAR_FUTURE_MS,
+        )
 
     def _store_result(
         self,
@@ -878,7 +921,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             pipe.xadd(key, {"data": raw}, trim_strategy=PureToken.MAXLEN, threshold=1)
             if keep_ms is not None:
                 pipe.pexpire(key, keep_ms)
-            pipe.zadd(self._results_set, {task_id: now_ms() + (keep_ms or to_ms(1e11))})
+            pipe.zadd(
+                self._results_set, {task_id: now_ms() + (keep_ms or _FAR_FUTURE_MS)}
+            )
 
     async def fail_task(
         self,
@@ -932,7 +977,11 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             if park:
                 pipe.zadd(
                     self._dead_key + msg["priority"],
-                    {task_id: now + to_ms(self.dlq_ttl or 1e11)},
+                    {
+                        task_id: now + to_ms(self.dlq_ttl)
+                        if self.dlq_ttl
+                        else _FAR_FUTURE_MS
+                    },
                 )
                 for key in keys:
                     if self.dlq_ttl:

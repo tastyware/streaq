@@ -102,8 +102,6 @@ redis.register_function('stage_task', function(keys, argv)
 end)
 
 redis.register_function('read_streams', function(keys, argv)
-  local stream_key = keys[1]
-
   local group_name = argv[1]
   local consumer_name = argv[2]
   local count = tonumber(argv[3])
@@ -111,9 +109,7 @@ redis.register_function('read_streams', function(keys, argv)
 
   local entries = {}
 
-  -- additional arguments are the names of custom priorities
-  for i = 5, #argv do
-    local stream = stream_key .. argv[i]
+  for _, stream in ipairs(keys) do
     local entry_table = {}
     -- first, check for idle messages to reclaim
     local reclaimed = redis.call('xautoclaim', stream, group_name, consumer_name, idle, '0-0', 'count', count)[2]

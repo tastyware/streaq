@@ -262,12 +262,11 @@ class Streaq(Library[str]):
     @ffi
     def read_streams(
         self,
-        stream_key: KeyT,
         group_name: str,
         consumer_name: str,
         count: int,
         idle: int,
-        *priorities: str,
+        *streams: KeyT,
     ) -> CommandRequest[Any]: ...
 
     @ffi

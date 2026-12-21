@@ -14,7 +14,6 @@ from anyio import (
     TaskHandle,
     create_task_group,
     sleep,
-    sleep_forever,
     wait_all_tasks_blocked,
 )
 
@@ -421,6 +420,31 @@ async def test_scheduled_task(worker: Worker):
         assert res.success
 
 
+async def test_deadline_across_idle_timeouts(redis_url: str):
+    worker = Worker(
+        redis_url=redis_url,
+        queue_name=uuid4().hex,
+        priorities=["low", "high"],
+        idle_timeout=0.2,
+    )
+
+    @worker.task
+    async def foobar() -> None: ...
+
+    async with worker:
+        later = await foobar.enqueue().start(delay=60, priority="high")
+    with patch.object(
+        worker, "_promote_delayed_tasks", wraps=worker._promote_delayed_tasks
+    ) as promote:
+        async with run_worker(worker):
+            await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
+            earlier = await foobar.enqueue().start(delay=1, priority="low")
+            assert (await earlier.result(3)).success
+            assert await later.status() == TaskStatus.SCHEDULED
+            # Startup and the earlier deadline only, not each idle timeout.
+            assert promote.await_count == 2
+
+
 async def test_bad_start_params(worker: Worker):
     @worker.task
     async def foobar() -> None:
@@ -470,7 +494,7 @@ async def test_cron_multiple_runs(worker: Worker):
     async with run_worker(worker):
         await sleep(5)
         assert val > 1
-        assert await worker.redis.xlen(worker._schedule_key) >= 2
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
 
 
 async def test_middleware(worker: Worker):
@@ -670,7 +694,6 @@ async def test_abort_burst(worker: Worker, monkeypatch: pytest.MonkeyPatch):
         await listen()
 
     monkeypatch.setattr(worker, "listen_for_aborts", paused_listener)
-    monkeypatch.setattr(worker, "schedule_delayed_tasks", sleep_forever)
 
     release = Event()
 
@@ -775,13 +798,9 @@ async def test_delayed_batch_shared_deadline(worker: Worker):
         promote = worker._lib.publish_delayed_tasks
         assert await promote(queue, stream, 100) == 100
         assert await worker.redis.xlen(stream) == 1000
-        # The scheduler must drain both remaining batches before its first sleep.
-        with (
-            patch("streaq.worker.now_ms", return_value=100),
-            patch("streaq.worker.sleep", side_effect=StopAsyncIteration),
-            pytest.raises(StopAsyncIteration),
-        ):
-            await worker.schedule_delayed_tasks()
+        with patch("streaq.worker.now_ms", return_value=100):
+            assert await worker._promote_delayed_tasks() == 100
+            assert await worker._promote_delayed_tasks() == 200
         entries = await worker.redis.xrange(stream)
         assert [e.field_values["task_id"] for e in entries] == sorted(due)
         assert await worker.redis.zcard(queue) == 1
@@ -797,11 +816,9 @@ async def test_abort_after_retry(worker: Worker):
         await wait_for(task.status, TaskStatus.SCHEDULED)
         groups = await worker.redis.xinfo_groups(worker._schedule_key)
         assert [group["name"] for group in groups] == [REDIS_GROUP]
-        assert await worker.redis.xlen(worker._schedule_key) == 1
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
         assert await task.abort(3)
-        entries = await worker.redis.xrange(worker._schedule_key)
-        retry_at, abort_at = (int(e.field_values["timestamp"]) for e in entries)
-        assert abort_at < retry_at
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
         assert isinstance((await task.result(3)).exception, StreaqCancelled)
 
 
