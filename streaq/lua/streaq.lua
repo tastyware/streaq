@@ -1,18 +1,39 @@
 #!lua name=streaq
 
 redis.register_function('create_groups', function(keys, argv)
-  local stream_key = keys[1]
-  local group_name = argv[1]
-
-  for i = 2, #argv do
-    local stream = stream_key .. argv[i]
-    -- create group if it doesn't exist
+  for _, stream in ipairs(keys) do
     local ok, groups = pcall(redis.call, 'xinfo', 'groups', stream)
     if not ok or #groups == 0 then
-      redis.call('xgroup', 'create', stream, group_name, '0', 'mkstream')
+      redis.call('xgroup', 'create', stream, argv[1], '0', 'mkstream')
     end
   end
 end)
+
+local function next_deadline(queue_key)
+  return tonumber(redis.call('zrange', queue_key, 0, 0, 'withscores')[2])
+end
+
+local function schedule_task(keys, argv)
+  local queue_key = keys[1]
+  local schedule_key = keys[2]
+
+  local task_id = argv[1]
+  local score = argv[2]
+  local update_only = argv[3]
+
+  local earliest = next_deadline(queue_key)
+  if update_only == '1' then
+    -- aborting must not insert a task into a queue it isn't in
+    if redis.call('zadd', queue_key, 'xx', 'ch', score, task_id) == 0 then return end
+  else
+    redis.call('zadd', queue_key, score, task_id)
+  end
+  if not earliest or tonumber(score) < earliest then
+    redis.call('xadd', schedule_key, '*', 'timestamp', score)
+  end
+end
+
+redis.register_function('schedule_task', schedule_task)
 
 redis.register_function('publish_delayed_tasks', function(keys, argv)
   local queue_key = keys[1]
@@ -20,15 +41,16 @@ redis.register_function('publish_delayed_tasks', function(keys, argv)
 
   local current_time = argv[1]
 
-  -- get and delete tasks ready to run from delayed queue (with scores)
-  local tids = redis.call('zrange', queue_key, 0, current_time, 'byscore', 'withscores')
+  local tids = redis.call('zrange', queue_key, '-inf', current_time, 'byscore', 'limit', 0, 1000, 'withscores')
   if #tids > 0 then
-    redis.call('zremrangebyscore', queue_key, 0, current_time)
+    -- remove only this batch
+    redis.call('zremrangebyrank', queue_key, 0, #tids / 2 - 1)
     -- add ready tasks to live queue, using scheduled fire time as enqueue_time
     for j = 1, #tids, 2 do
       redis.call('xadd', stream_key, '*', 'task_id', tids[j], 'enqueue_time', tids[j + 1])
     end
   end
+  return next_deadline(queue_key)
 end)
 
 redis.register_function('publish_task', function(keys, argv)
@@ -36,6 +58,7 @@ redis.register_function('publish_task', function(keys, argv)
   local queue_key = keys[2]
   local task_key = keys[3]
   local results_key = keys[4]
+  local schedule_key = keys[5]
 
   local task_id = argv[1]
   local task_data = argv[2]
@@ -55,7 +78,7 @@ redis.register_function('publish_task', function(keys, argv)
   if not res then return end
   -- delayed queue
   if score ~= '0' then
-    redis.call('zadd', queue_key, score, task_id)
+    schedule_task({queue_key, schedule_key}, {task_id, score})
   -- live queue
   else
     redis.call('xadd', stream_key, '*', 'task_id', task_id, 'enqueue_time', current_time)
@@ -142,6 +165,7 @@ redis.register_function('schedule_cron_job', function(keys, argv)
   local queue_key = keys[2]
   local data_key = keys[3]
   local task_key = keys[4]
+  local schedule_key = keys[5]
 
   local task_id = argv[1]
   local score = argv[2]
@@ -150,7 +174,7 @@ redis.register_function('schedule_cron_job', function(keys, argv)
 
   -- check if another worker already handled this
   if redis.call('zadd', cron_key, 'gt', 'ch', score, member) ~= 0 then
-    redis.call('zadd', queue_key, score, task_id)
+    schedule_task({queue_key, schedule_key}, {task_id, score})
     redis.call('copy', data_key, task_key)
     if expire ~= '0' then
       redis.call('pexpire', task_key, expire)

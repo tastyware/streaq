@@ -191,10 +191,9 @@ class ReadStreamsCallback(
 
 
 _code = (Path(__file__).parent / "lua/streaq.lua").read_text()
-_postfix = "_" + uuid5(NAMESPACE_OID, _code).hex[:8]
-_name = "streaq" + _postfix
+_name = "streaq_" + uuid5(NAMESPACE_OID, _code).hex[:8]
 _code = _code.replace("name=streaq", f"name={_name}")
-_code = _code.replace("', function(keys", f"{_postfix}', function(keys")
+_code = _code.replace("redis.register_function('", f"redis.register_function('{_name}_")
 
 
 def ffi(
@@ -204,7 +203,7 @@ def ffi(
     Like coredis' ``wraps``, but maps to the versioned Lua function name.
     """
 
-    return wraps(function_name=func.__name__ + _postfix, verify_existence=False)(func)
+    return wraps(function_name=f"{_name}_{func.__name__}", verify_existence=False)(func)
 
 
 class Streaq(Library[str]):
@@ -217,12 +216,22 @@ class Streaq(Library[str]):
 
     @ffi
     def create_groups(
-        self, stream_key: KeyT, group_name: str, *priorities: str
+        self, group_name: str, *streams: KeyT
     ) -> CommandRequest[None]: ...
 
     @ffi
     def publish_delayed_tasks(
         self, queue_key: KeyT, stream_key: KeyT, current_time: int
+    ) -> CommandRequest[int | None]: ...
+
+    @ffi
+    def schedule_task(
+        self,
+        queue_key: KeyT,
+        schedule_key: KeyT,
+        task_id: str,
+        score: int,
+        update_only: int = 0,
     ) -> CommandRequest[None]: ...
 
     @ffi
@@ -232,6 +241,7 @@ class Streaq(Library[str]):
         queue_key: KeyT,
         task_key: KeyT,
         results_key: KeyT,
+        schedule_key: KeyT,
         task_id: str,
         task_data: Any,
         score: int,
@@ -279,6 +289,7 @@ class Streaq(Library[str]):
         queue_key: KeyT,
         data_key: KeyT,
         task_key: KeyT,
+        schedule_key: KeyT,
         task_id: str,
         score: int,
         member: str,

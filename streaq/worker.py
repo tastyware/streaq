@@ -65,6 +65,7 @@ from streaq.constants import (
     REDIS_RESULTS_SET,
     REDIS_RETRY,
     REDIS_RUNNING_SET,
+    REDIS_SCHEDULE,
     REDIS_STREAM,
     REDIS_TASK,
     UTILITIES_FILTER,
@@ -278,6 +279,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._cron_registry_key = self._prefix + REDIS_CRON + "jobs"
         self._cron_schedule_key = self._prefix + REDIS_CRON + "schedule"
         self._queue_key = self._prefix + REDIS_QUEUE
+        self._schedule_key = self._prefix + REDIS_SCHEDULE
         self._stream_key = self._prefix + REDIS_STREAM
         self._dead_key = self._prefix + REDIS_DEAD
         self._task_key = self._prefix + REDIS_TASK
@@ -567,7 +569,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             async with self.redis.pipeline(transaction=False) as pipe:
                 # create consumer group if it doesn't exist
                 Streaq(pipe).create_groups(
-                    self._stream_key, REDIS_GROUP, *self.priorities
+                    REDIS_GROUP, self._schedule_key, *self._streams
                 )
                 # initial cron schedules
                 for cj in self.registry.values():
@@ -822,6 +824,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         self._queue_key + self.priorities[-1],
                         self._cron_data_key + fn_name,
                         self._task_key + new_id,
+                        self._schedule_key,
                         new_id,
                         ts,
                         fn_name,
@@ -837,16 +840,20 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             async with self.redis.pipeline(transaction=False) as pipe:
                 now = now_ms()
                 lib = Streaq(pipe)
-                for priority in self.priorities:
+                deadlines = [
                     lib.publish_delayed_tasks(
                         self._queue_key + priority, self._stream_key + priority, now
                     )
+                    for priority in self.priorities
+                ]
                 cron_jobs = pipe.zrange(
                     self._cron_schedule_key, 0, now, sortby=PureToken.BYSCORE
                 )
             if ready := await cron_jobs:
                 await self.schedule_cron_jobs(ready)
-            await sleep(max(0, 0.5 - current_time() + start_time))
+            # don't wait if a batch is overdue
+            if all(ts is None or ts > now for ts in [await d for d in deadlines]):
+                await sleep(max(0, 0.5 - current_time() + start_time))
 
     def _store_result(
         self,
@@ -1039,7 +1046,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 self._release_task(pipe, msg)
                 # An abort between leaving the cancel scope and this ZADD may time out.
                 # The next claim still sees the flag and skips execution.
-                pipe.zadd(self._queue_key + msg["priority"], {task_id: schedule})
+                Streaq(pipe).schedule_task(
+                    self._queue_key + msg["priority"],
+                    self._schedule_key,
+                    task_id,
+                    schedule,
+                )
         else:
             async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.srem(self._running_set, [task_id])
@@ -1366,6 +1378,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             self._queue_key + task.priority,
             self._task_key + task.id,
             self._results_key + task.id,
+            self._schedule_key,
             task.id,
             data,
             score,
@@ -1529,9 +1542,14 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             notification = pipe.xadd(self._notify_key, {"task_id": task_id})
             pipe.pexpire(self._notify_key, self.idle_timeout)
             now = now_ms()
+            lib = Streaq(pipe)
             for priority in self.priorities:
-                pipe.zadd(
-                    self._queue_key + priority, {task_id: now}, condition=PureToken.XX
+                lib.schedule_task(
+                    self._queue_key + priority,
+                    self._schedule_key,
+                    task_id,
+                    now,
+                    update_only=1,
                 )
 
         if await done or not (await exists or await running):

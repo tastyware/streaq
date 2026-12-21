@@ -18,6 +18,7 @@ from anyio import (
     wait_all_tasks_blocked,
 )
 
+from streaq.constants import REDIS_GROUP
 from streaq.task import TaskStatus
 from streaq.types import ReturnCoroutine, StreaqCancelled, StreaqError, StreaqRetry
 from streaq.worker import Worker
@@ -469,6 +470,7 @@ async def test_cron_multiple_runs(worker: Worker):
     async with run_worker(worker):
         await sleep(5)
         assert val > 1
+        assert await worker.redis.xlen(worker._schedule_key) >= 2
 
 
 async def test_middleware(worker: Worker):
@@ -608,6 +610,7 @@ async def test_abort_unknown_id(worker: Worker):
 
     async with run_worker(worker):
         assert not await worker.abort_by_id("missing")
+        assert not await worker.redis.xlen(worker._schedule_key)
         assert not await worker.redis.exists([worker._aborted_key + "missing"])
         task = await foobar.enqueue().start(id="missing")
         assert (await task.result(3)).success
@@ -734,6 +737,56 @@ async def test_abort_during_retry(worker: Worker):
         assert isinstance((await task.result(3)).exception, StreaqCancelled)
 
 
+async def test_schedule_notifications(worker: Worker):
+    @worker.task
+    async def foobar() -> None: ...
+
+    async with worker:
+        start = int(time.time()) + 60
+        for offset in (10, 20, 10, 0):
+            await foobar.enqueue().start(
+                schedule=datetime.fromtimestamp(start + offset)
+            )
+        entries = await worker.redis.xrange(worker._schedule_key)
+        assert [int(e.field_values["timestamp"]) for e in entries] == [
+            (start + 10) * 1000,
+            start * 1000,
+        ]
+
+        priority = worker.priorities[-1]
+        queue = worker._queue_key + priority
+        stream = worker._stream_key + priority
+        promote = worker._lib.publish_delayed_tasks
+        assert await promote(queue, stream, start * 1000) == (start + 10) * 1000
+        assert await promote(queue, stream, (start + 10) * 1000) == (start + 20) * 1000
+        assert await promote(queue, stream, (start + 20) * 1000) is None
+        assert await worker.redis.xlen(stream) == 4
+
+
+async def test_delayed_batch_shared_deadline(worker: Worker):
+    async with worker:
+        priority = worker.priorities[-1]
+        queue = worker._queue_key + priority
+        stream = worker._stream_key + priority
+        due = [str(i) for i in range(2001)]
+        await worker.redis.zadd(queue, {task_id: 100 for task_id in due})
+        await worker.redis.zadd(queue, {"later": 200})
+
+        promote = worker._lib.publish_delayed_tasks
+        assert await promote(queue, stream, 100) == 100
+        assert await worker.redis.xlen(stream) == 1000
+        # The scheduler must drain both remaining batches before its first sleep.
+        with (
+            patch("streaq.worker.now_ms", return_value=100),
+            patch("streaq.worker.sleep", side_effect=StopAsyncIteration),
+            pytest.raises(StopAsyncIteration),
+        ):
+            await worker.schedule_delayed_tasks()
+        entries = await worker.redis.xrange(stream)
+        assert [e.field_values["task_id"] for e in entries] == sorted(due)
+        assert await worker.redis.zcard(queue) == 1
+
+
 async def test_abort_after_retry(worker: Worker):
     @worker.task
     async def retry() -> None:
@@ -742,7 +795,13 @@ async def test_abort_after_retry(worker: Worker):
     async with run_worker(worker):
         task = await retry.enqueue()
         await wait_for(task.status, TaskStatus.SCHEDULED)
+        groups = await worker.redis.xinfo_groups(worker._schedule_key)
+        assert [group["name"] for group in groups] == [REDIS_GROUP]
+        assert await worker.redis.xlen(worker._schedule_key) == 1
         assert await task.abort(3)
+        entries = await worker.redis.xrange(worker._schedule_key)
+        retry_at, abort_at = (int(e.field_values["timestamp"]) for e in entries)
+        assert abort_at < retry_at
         assert isinstance((await task.result(3)).exception, StreaqCancelled)
 
 
