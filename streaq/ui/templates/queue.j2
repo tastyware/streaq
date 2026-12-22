@@ -88,9 +88,10 @@
           <form hx-patch="{{ base_url }}queue" hx-trigger="change" hx-target="#tasks" hx-swap="outerHTML"
             hx-indicator="#tasks-wrap">
             <div class="row mb-3" style="max-height: 100%">
-              <div class="col-6">
+              <div class="{{ 'col-6' if priorities | length > 1 else 'col-8' }}">
                 <h3 class="card-title">Tasks</h3>
               </div>
+              {% if priorities | length > 1 %}
               <div class="col-2" id="priority-col">
                 <label for="priority">Priority</label>
                 <select name="priority" class="form-select" id="priority">
@@ -99,6 +100,7 @@
                   {% endfor %}
                 </select>
               </div>
+              {% endif %}
               <div class="col-2">
                 <label for="function">Function</label>
                 <select name="functions" class="form-select" multiple id="function">

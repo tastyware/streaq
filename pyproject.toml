@@ -56,7 +56,7 @@ authors = [
 dependencies = [
     "anyio>=4.15.0",
     "coredis>=6.9.0",
-    "crontab>=1.0.5",
+    "cronsim>=2.9",
     "typer>=0.19.2",
     "watchfiles>=1.1.0",
 ]

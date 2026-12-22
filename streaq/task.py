@@ -338,7 +338,7 @@ class Task(Generic[P, R_co]):
     async def _chain(self) -> Task[P, R_co]:
         now = now_ms()
         # iterate over chain
-        if self._after or self._triggers:
+        if self._after or self._triggers or isinstance(self.schedule, str):
             async with self.worker.redis.pipeline(transaction=False) as pipe:
                 await self._recurse(Streaq(pipe), pipe, now)
         else:

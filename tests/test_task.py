@@ -4,17 +4,75 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from anyio import TaskHandle, create_task_group, sleep
+from anyio import (
+    CancelScope,
+    Event,
+    TaskHandle,
+    create_task_group,
+    sleep,
+    wait_all_tasks_blocked,
+)
 
+from streaq.constants import REDIS_GROUP
 from streaq.task import TaskStatus
-from streaq.types import ReturnCoroutine, StreaqError, StreaqRetry
+from streaq.types import ReturnCoroutine, StreaqCancelled, StreaqError, StreaqRetry
 from streaq.worker import Worker
 from tests.conftest import run_worker, wait_for
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_result_stream_multiple_readers(redis_url: str):
+    worker = Worker(redis_url=redis_url, queue_name=uuid4().hex)
+    other = Worker(redis_url=redis_url, queue_name=worker.queue_name)
+    release = Event()
+
+    @worker.task(ttl=None)
+    async def answer() -> int:
+        await release.wait()
+        return 42
+
+    async with run_worker(worker), other:
+        task = await answer.enqueue()
+        async with create_task_group() as tg:
+            first = tg.start_soon(task.result, 3)
+            second = tg.start_soon(other.result_by_id, task.id, 3)
+            await wait_all_tasks_blocked()
+            release.set()
+            assert (
+                (await first)
+                == (await second)
+                == (await other.result_by_id(task.id, 3))
+            )
+            assert first.return_value.result == 42
+        key = worker._results_key + task.id
+        assert await worker.redis.xlen(key) == 1
+        assert await worker.redis.pttl(key) == -1
+
+
+async def test_results_for_mixed_readers(worker: Worker):
+    release = Event()
+
+    @worker.task
+    async def echo(value: int) -> int:
+        if value == 2:
+            await release.wait()
+        return value
+
+    async with run_worker(worker):
+        ready = await echo.enqueue(1)
+        await ready.result(3)
+        pending = await echo.enqueue(2)
+        async with create_task_group() as tg:
+            batch = tg.start_soon(worker.results_for, [pending, ready, pending], 3)
+            await wait_all_tasks_blocked()
+            release.set()
+            assert [r.result for r in await batch] == [2, 1, 2]
+        assert await worker.results_for([]) == []
 
 
 async def test_result_timeout(worker: Worker):
@@ -88,7 +146,7 @@ async def test_task_cron(worker: Worker):
     async def cron1() -> bool:
         return True
 
-    @worker.cron("* * * * * * *")  # once/second
+    @worker.cron("* * * * * *")  # once/second
     async def cron2() -> None:
         nonlocal task_id
         task_id = cron2.context.task_id
@@ -362,6 +420,31 @@ async def test_scheduled_task(worker: Worker):
         assert res.success
 
 
+async def test_deadline_across_idle_timeouts(redis_url: str):
+    worker = Worker(
+        redis_url=redis_url,
+        queue_name=uuid4().hex,
+        priorities=["low", "high"],
+        idle_timeout=0.2,
+    )
+
+    @worker.task
+    async def foobar() -> None: ...
+
+    async with worker:
+        later = await foobar.enqueue().start(delay=60, priority="high")
+    with patch.object(
+        worker, "_enqueue_scheduled_tasks", wraps=worker._enqueue_scheduled_tasks
+    ) as promote:
+        async with run_worker(worker):
+            await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
+            earlier = await foobar.enqueue().start(delay=1, priority="low")
+            assert (await earlier.result(3)).success
+            assert await later.status() == TaskStatus.SCHEDULED
+            # Startup and the earlier deadline only, not each idle timeout.
+            assert promote.await_count == 2
+
+
 async def test_bad_start_params(worker: Worker):
     @worker.task
     async def foobar() -> None:
@@ -383,12 +466,13 @@ async def test_failed_abort(worker: Worker, wait: int):
         # finished without a stored result
         await wait_for(task.status, None)
         assert not await task.abort(wait)
+        assert not await worker.redis.sismember(worker._abort_key, task.id)
 
 
 async def test_sync_cron(worker: Worker):
     task_id = ""
 
-    @worker.cron("* * * * * * *")
+    @worker.cron("* * * * * *")
     def cronjob() -> None:
         nonlocal task_id
         task_id = cronjob.context.task_id
@@ -401,7 +485,7 @@ async def test_sync_cron(worker: Worker):
 async def test_cron_multiple_runs(worker: Worker):
     val = 0
 
-    @worker.cron("* * * * * * *")
+    @worker.cron("* * * * * *")
     async def cronjob() -> None:
         nonlocal val
         val += 1
@@ -409,6 +493,7 @@ async def test_cron_multiple_runs(worker: Worker):
     async with run_worker(worker):
         await sleep(5)
         assert val > 1
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
 
 
 async def test_middleware(worker: Worker):
@@ -510,7 +595,7 @@ async def test_task_with_custom_name(worker: Worker):
 async def test_cron_with_custom_name(worker: Worker):
     task_id = ""
 
-    @worker.cron("* * * * * * *", name="foo")
+    @worker.cron("* * * * * *", name="foo")
     async def cronjob() -> None:
         nonlocal task_id
         task_id = cronjob.context.task_id
@@ -521,7 +606,7 @@ async def test_cron_with_custom_name(worker: Worker):
 
     assert cronjob.fn_name == "foo"
     with pytest.raises(StreaqError):
-        worker.cron("* * * * * * *", name="foo")(cronjob1)
+        worker.cron("* * * * * *", name="foo")(cronjob1)
 
     async with run_worker(worker):
         await wait_for(lambda: task_id)
@@ -538,17 +623,218 @@ async def test_abort(worker: Worker, ttl: int, wait: int):
     async with run_worker(worker):
         task = await foobar.enqueue()
         await sleep(wait)
-        assert await task.abort(3)
+        if ttl:
+            assert await task.abort(3)
+        else:
+            # Cancellation still works, but there is no result to confirm it.
+            assert not await task.abort(timeout=timedelta(milliseconds=100))
+            await wait_for(task.status, None, timeout=3)
+            assert worker.counters["aborted"] == 1
 
 
-async def test_abort_delayed(worker: Worker):
+async def test_abort_unknown_id(worker: Worker):
     @worker.task
     async def foobar() -> None:
         pass
 
     async with run_worker(worker):
+        assert not await worker.abort_by_id("missing")
+        assert not await worker.redis.xlen(worker._schedule_key)
+        assert not await worker.redis.sismember(worker._abort_key, "missing")
+        task = await foobar.enqueue().start(id="missing")
+        assert (await task.result(3)).success
+
+
+async def test_abort_on_another_worker(redis_url: str):
+    queue = uuid4().hex
+    # Separate priorities ensure each worker owns exactly one task.
+    first = Worker(redis_url=redis_url, queue_name=queue, priorities=["first"])
+    second = Worker(redis_url=redis_url, queue_name=queue, priorities=["second"])
+
+    async def sleeper() -> None:
+        await sleep(10)
+
+    async with create_task_group() as tg:
+        local = first.task()(sleeper)
+        remote = second.task()(sleeper)
+        await tg.start(first.run_async)
+        await tg.start(second.run_async)
+        a = await local.enqueue()
+        b = await remote.enqueue()
+        await wait_for(first.running, 1)
+        await wait_for(second.running, 1)
+        assert await first.abort_by_id(b.id, timeout=3)
+        await wait_for(lambda: first._notify_cursor != "0-0")
+        assert first.running() == 1
+        # A blocked reader must also see the first abort after the stream expires.
+        await first.redis.pexpire(first._notify_key, 1)
+        await wait_for(lambda: first.redis.exists([first._notify_key]), 0)
+        assert await second.abort_by_id(a.id, timeout=3)
+        tg.cancel_scope.cancel()
+
+
+async def test_abort_notification_trimming(worker: Worker):
+    async with worker:
+        key = worker._notify_key
+        # Approximate trimming only removes entire stream nodes.
+        async with worker.redis.pipeline(transaction=False) as pipe:
+            for i in range(1, 201):
+                pipe.xadd(key, {"task_id": "old"}, identifier=f"{i}-0")
+            pipe.xadd(key, {"task_id": "recent"})
+        await worker.abort_by_id("missing", timeout=0)
+        entries = await worker.redis.xrange(key)
+        assert len(entries) < 201
+        assert entries[-1].field_values["task_id"] == "recent"
+
+
+async def test_abort_burst(worker: Worker, monkeypatch: pytest.MonkeyPatch):
+    worker.idle_timeout = 10_500
+    # Keep the listener paused until all notifications have been written.
+    listen = worker.listen_for_aborts
+    ready = Event()
+
+    async def paused_listener() -> None:
+        await ready.wait()
+        await listen()
+
+    monkeypatch.setattr(worker, "listen_for_aborts", paused_listener)
+
+    release = Event()
+
+    @worker.task
+    async def sleeper() -> None:
+        await release.wait()
+
+    async with run_worker(worker):
+        # A notification from before this ID was assigned must not cancel it.
+        await worker.abort_by_id("reused", timeout=0)
+        survivor = await sleeper.enqueue().start(id="reused")
+        tasks = [await sleeper.enqueue() for _ in range(2)]
+        await wait_for(worker.running, 3)
+        for task in tasks:
+            await task.abort(timeout=0)
+        entries = await worker.redis.xrange(worker._notify_key)
+        assert [e.field_values["task_id"] for e in entries] == [t.id for t in tasks]
+        assert 0 < await worker.redis.pttl(worker._notify_key) <= worker.idle_timeout
+        ready.set()
+        for task in tasks:
+            assert isinstance((await task.result(3)).exception, StreaqCancelled)
+        release.set()
+        assert (await survivor.result(3)).success
+
+
+async def test_abort_during_claim(worker: Worker, monkeypatch: pytest.MonkeyPatch):
+    claimed, resume = Event(), Event()
+    deserialize = worker.deserialize
+
+    async def paused_deserialize(data: Any) -> Any:
+        claimed.set()
+        await resume.wait()
+        return await deserialize(data)
+
+    monkeypatch.setattr(worker, "deserialize", paused_deserialize)
+
+    @worker.task
+    async def foobar() -> None:
+        pytest.fail("aborted task ran")
+
+    async with run_worker(worker):
+        task = await foobar.enqueue()
+        await wait_for(claimed.is_set)
+        scope = worker._cancel_scopes[task.id]
+        with patch.object(worker.redis, "sismember", side_effect=AssertionError):
+            await task.abort(timeout=0)
+            await wait_for(lambda: scope.cancel_called)
+            resume.set()
+            assert isinstance((await task.result(3)).exception, StreaqCancelled)
+        assert task.id not in worker._cancel_scopes
+
+
+async def test_abort_during_retry(worker: Worker):
+    @worker.task
+    async def retry() -> None:
+        assert retry.context.tries == 1
+        # Let the retry be scheduled before the abort can cancel the task.
+        with CancelScope(shield=True):
+            await worker.abort_by_id(retry.context.task_id, timeout=0)
+            raise StreaqRetry(delay=1)
+
+    async with run_worker(worker):
+        task = await retry.enqueue()
+        assert isinstance((await task.result(3)).exception, StreaqCancelled)
+
+
+async def test_schedule_notifications(worker: Worker):
+    @worker.task
+    async def foobar() -> None: ...
+
+    async with worker:
+        start = int(time.time()) + 60
+        for offset in (10, 20, 10, 0):
+            await foobar.enqueue().start(
+                schedule=datetime.fromtimestamp(start + offset)
+            )
+        entries = await worker.redis.xrange(worker._schedule_key)
+        assert [int(e.field_values["timestamp"]) for e in entries] == [
+            (start + 10) * 1000,
+            start * 1000,
+        ]
+
+        priority = worker.priorities[-1]
+        queue = worker._queue_key + priority
+        stream = worker._stream_key + priority
+        promote = worker._lib.publish_delayed_tasks
+        assert await promote(queue, stream, start * 1000) == (start + 10) * 1000
+        assert await promote(queue, stream, (start + 10) * 1000) == (start + 20) * 1000
+        assert await promote(queue, stream, (start + 20) * 1000) is None
+        assert await worker.redis.xlen(stream) == 4
+
+
+async def test_delayed_batch_shared_deadline(worker: Worker):
+    async with worker:
+        priority = worker.priorities[-1]
+        queue = worker._queue_key + priority
+        stream = worker._stream_key + priority
+        due = [str(i) for i in range(2001)]
+        await worker.redis.zadd(queue, {task_id: 100 for task_id in due})
+        await worker.redis.zadd(queue, {"later": 200})
+
+        promote = worker._lib.publish_delayed_tasks
+        assert await promote(queue, stream, 100) == 100
+        assert await worker.redis.xlen(stream) == 1000
+        with patch("streaq.worker.now_ms", return_value=100):
+            assert await worker._enqueue_scheduled_tasks() == 100
+            assert await worker._enqueue_scheduled_tasks() == 200
+        entries = await worker.redis.xrange(stream)
+        assert [e.field_values["task_id"] for e in entries] == sorted(due)
+        assert await worker.redis.zcard(queue) == 1
+
+
+async def test_abort_after_retry(worker: Worker):
+    @worker.task
+    async def retry() -> None:
+        raise StreaqRetry(delay=60)
+
+    async with run_worker(worker):
+        task = await retry.enqueue()
+        await wait_for(task.status, TaskStatus.SCHEDULED)
+        groups = await worker.redis.xinfo_groups(worker._schedule_key)
+        assert [group["name"] for group in groups] == [REDIS_GROUP]
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
+        assert await task.abort(3)
+        await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
+        assert isinstance((await task.result(3)).exception, StreaqCancelled)
+
+
+async def test_abort_delayed(worker: Worker):
+    @worker.task
+    async def foobar() -> None:
+        pytest.fail("aborted delayed task ran")
+
+    async with run_worker(worker):
         task = await foobar.enqueue().start(delay=10)
         assert await task.abort(3)
+        assert isinstance((await task.result(3)).exception, StreaqCancelled)
 
 
 async def test_task_expired(worker: Worker):
@@ -563,6 +849,7 @@ async def test_task_expired(worker: Worker):
     async with run_worker(worker):
         res = await task.result(3)
         assert not res.success and isinstance(res.exception, StreaqError)
+        await wait_for(lambda: task.id not in worker._cancel_scopes)
 
 
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
@@ -585,8 +872,8 @@ async def test_dynamic_cron(worker: Worker):
         vals.append(val)
 
     async with run_worker(worker):
-        task = await foobar.enqueue(1).start(schedule="* * * * * * *")
-        await wait_for(lambda: vals)
+        task = await foobar.enqueue(1).start(schedule="* * * * * *")
+        await wait_for(lambda: len(vals) >= 2)
         await task.unschedule()
         await sleep(2)
         last_len = len(vals)
