@@ -1,6 +1,6 @@
 .PHONY: install lint test docs cleanup
 
-REDIS_VERSION ?= 8.10
+REDIS_VERSION ?= latest
 PYTHON_VERSION ?= 3.11
 COVERAGE_EXCLUDE ?= xreadgroup-no-max-count
 

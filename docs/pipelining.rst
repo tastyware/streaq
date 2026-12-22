@@ -172,7 +172,7 @@ For long-running tasks you don't want to hold slots indefinitely (eg something t
 Waiting on many tasks
 ~~~~~~~~~~~~~~~~~~~~~
 
-Each call to ``Task.result()`` opens its own pub/sub connection while it waits. That's fine for a handful of tasks, but an orchestrator fanning out to hundreds of tasks would hold hundreds of connections. ``Worker.results_for()`` waits for any number of tasks over a single connection:
+Each call to ``Task.result()`` holds a Redis connection while it waits. That's fine for a handful of tasks, but an orchestrator fanning out to hundreds of tasks would hold hundreds of connections. ``Worker.results_for()`` waits for any number of tasks over a single connection:
 
 .. code-block:: python
 

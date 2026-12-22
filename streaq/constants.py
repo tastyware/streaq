@@ -1,5 +1,4 @@
 REDIS_ABORT_SET = ":index:aborted"
-REDIS_ABORT = ":task:aborted:"
 REDIS_CRON = ":cron:"
 REDIS_DEAD = ":queues:dead:"
 REDIS_DEPENDS_SET = ":index:depends"

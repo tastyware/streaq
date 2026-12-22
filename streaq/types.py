@@ -132,6 +132,7 @@ class TaskContext:
 ReturnCoroutine: TypeAlias = Callable[..., Coroutine[Any, Any, Any]]
 TypedCoroutine: TypeAlias = Coroutine[Any, Any, R_co]
 Middleware: TypeAlias = Callable[[ReturnCoroutine], ReturnCoroutine]
+CronBatch: TypeAlias = tuple[int | None, list[str], list[str | None]]
 Entries: TypeAlias = dict[str, tuple[StreamEntry, ...]] | None
 
 AsyncCron: TypeAlias = Callable[[], TypedCoroutine[R_co]]
@@ -280,6 +281,11 @@ class Streaq(Library[str]):
         message_id: str,
         task_id: str,
     ) -> CommandRequest[int | None]: ...
+
+    @ffi
+    def fetch_cron_jobs(
+        self, cron_key: KeyT, registry_key: KeyT, current_time: int
+    ) -> CommandRequest[CronBatch]: ...
 
     @ffi
     def schedule_cron_job(

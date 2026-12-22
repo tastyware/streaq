@@ -46,7 +46,7 @@ The ``task`` decorator has several optional arguments that can be used to custom
 - ``retry_timeouts``: whether to retry the task if it times out; defaults to ``False``
 - ``silent``: whether to silence task logs; defaults to False
 - ``timeout``: amount of time to run the task before raising ``TimeoutError``; ``None`` means never timeout
-- ``ttl``: amount of time to store task result in Redis; defaults to 5 minutes. ``None`` means never delete results, ``0`` means never store results
+- ``ttl``: amount of time to store task result in Redis; defaults to 5 minutes. ``None`` means never delete results, ``0`` means never store results. (Note that a TTL of ``0`` means you will not be able to fetch results or confirm task abortion was successful!)
 
 For example:
 
@@ -269,7 +269,7 @@ Tasks that are running or enqueued can be aborted manually:
    task = await sleeper.enqueue(3)
    await task.abort()
 
-Here, the result of the ``abort`` call will be a boolean representing whether the task was successfully cancelled.
+``abort`` returns ``True`` if the worker confirms cancellation before the timeout. With ``timeout=0``, it requests cancellation and returns ``False`` without waiting for confirmation.
 
 Cron jobs
 ---------

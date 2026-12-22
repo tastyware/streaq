@@ -9,18 +9,12 @@ redis.register_function('create_groups', function(keys, argv)
   end
 end)
 
-local function next_deadline(queue_key)
-  return tonumber(redis.call('zrange', queue_key, 0, 0, 'withscores')[2])
+local function next_deadline(queue_key, rank)
+  rank = rank or 0
+  return tonumber(redis.call('zrange', queue_key, rank, rank, 'withscores')[2])
 end
 
-local function schedule_task(keys, argv)
-  local queue_key = keys[1]
-  local schedule_key = keys[2]
-
-  local task_id = argv[1]
-  local score = argv[2]
-  local update_only = argv[3]
-
+local function schedule_task(queue_key, schedule_key, task_id, score, update_only)
   local earliest = next_deadline(queue_key)
   if update_only == '1' then
     -- aborting must not insert a task into a queue it isn't in
@@ -33,7 +27,9 @@ local function schedule_task(keys, argv)
   end
 end
 
-redis.register_function('schedule_task', schedule_task)
+redis.register_function('schedule_task', function(keys, argv)
+  schedule_task(keys[1], keys[2], argv[1], argv[2], argv[3])
+end)
 
 redis.register_function('publish_delayed_tasks', function(keys, argv)
   local queue_key = keys[1]
@@ -78,7 +74,7 @@ redis.register_function('publish_task', function(keys, argv)
   if not res then return end
   -- delayed queue
   if score ~= '0' then
-    schedule_task({queue_key, schedule_key}, {task_id, score})
+    schedule_task(queue_key, schedule_key, task_id, score)
   -- live queue
   else
     redis.call('xadd', stream_key, '*', 'task_id', task_id, 'enqueue_time', current_time)
@@ -156,6 +152,21 @@ redis.register_function('claim_task', function(keys, argv)
   end
 end)
 
+redis.register_function('fetch_cron_jobs', function(keys, argv)
+  local cron_key = keys[1]
+  local registry_key = keys[2]
+
+  local current_time = argv[1]
+
+  local ready = redis.call('zrange', cron_key, '-inf', current_time, 'byscore', 'limit', 0, 1000)
+  local tabs = {}
+  if #ready > 0 then
+    tabs = redis.call('hmget', registry_key, unpack(ready))
+  end
+  -- The first job outside this batch may already be due.
+  return {next_deadline(cron_key, #ready) or false, ready, tabs}
+end)
+
 redis.register_function('schedule_cron_job', function(keys, argv)
   local cron_key = keys[1]
   local queue_key = keys[2]
@@ -169,8 +180,8 @@ redis.register_function('schedule_cron_job', function(keys, argv)
   local expire = argv[4]
 
   -- check if another worker already handled this
-  if redis.call('zadd', cron_key, 'gt', 'ch', score, member) ~= 0 then
-    schedule_task({queue_key, schedule_key}, {task_id, score})
+  if redis.call('zadd', cron_key, 'xx', 'gt', 'ch', score, member) ~= 0 then
+    schedule_task(queue_key, schedule_key, task_id, score)
     redis.call('copy', data_key, task_key)
     if expire ~= '0' then
       redis.call('pexpire', task_key, expire)

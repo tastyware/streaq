@@ -16,7 +16,6 @@ from contextlib import (
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
-from itertools import count
 from textwrap import shorten
 from typing import Any, Generic, Literal, Self, cast, overload
 from uuid import NAMESPACE_OID, uuid4, uuid5
@@ -57,7 +56,6 @@ from cronsim import CronSim
 
 from streaq import logger
 from streaq.constants import (
-    REDIS_ABORT,
     REDIS_ABORT_SET,
     REDIS_CRON,
     REDIS_DEAD,
@@ -289,6 +287,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._queue_key = self._prefix + REDIS_QUEUE
         self._schedule_key = self._prefix + REDIS_SCHEDULE
         self._stream_key = self._prefix + REDIS_STREAM
+        self._health_key = f"{self._prefix}{REDIS_HEALTH}:{self.id}"
         self._dead_key = self._prefix + REDIS_DEAD
         self._task_key = self._prefix + REDIS_TASK
         self._results_key = self._prefix + REDIS_RESULT
@@ -297,7 +296,6 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         # all workers, to avoid a thundering herd)
         self._notify_key = self._prefix + REDIS_NOTIFY
         self._notify_cursor = "0-0"
-        self._aborted_key = self._prefix + REDIS_ABORT
         self._previous_key = self._prefix + REDIS_PREVIOUS
         self._results_set = self._prefix + REDIS_RESULTS_SET
         self._retry_key = self._prefix + REDIS_RETRY
@@ -579,7 +577,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             tasks: list[Task[Any, Any]] = []
             async with self.redis.pipeline(transaction=False) as pipe:
                 # create consumer group if it doesn't exist
-                Streaq(pipe).create_groups(REDIS_GROUP, *self._streams)
+                lib = Streaq(pipe)
+                lib.create_groups(REDIS_GROUP, *self._streams)
                 # initial cron schedules
                 for cj in self.registry.values():
                     if not cj.crontab:
@@ -593,7 +592,10 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         self._cron_data_key + cj.fn_name, await task.serialize(now)
                     )
                     pipe.hset(self._cron_registry_key, {cj.fn_name: cj.crontab})
-                    pipe.zadd(self._cron_schedule_key, {cj.fn_name: ts})
+                    lib.schedule_task(
+                        self._cron_schedule_key, self._schedule_key, cj.fn_name, ts
+                    )
+                pipe.set(self._health_key, str(self), px=self.idle_timeout)
             await self.enqueue_many(tasks)
             start_time = current_time()
             send, receive = create_memory_object_stream[StreamMessage](
@@ -610,7 +612,6 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         self.run_consumers, receive, scope, tg.cancel_scope
                     )
                     tg.start_soon(self.listen_for_aborts)
-                    tg.start_soon(self.poll_cron_jobs)
                     tg.start_soon(self.producer, send, limiter, tg.cancel_scope)
                     task_status.started()
                     self._running = True
@@ -679,40 +680,37 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         recover overdue tasks if another worker exits.
         """
         timeout = self.idle_timeout / 1000 * 0.9  # 10% buffer
-        health_key = f"{self._prefix}{REDIS_HEALTH}:{self.id}"
         # prevent cancellation until consumers finish
         with scope:
-            for i in count():
+            while True:
+                await sleep(timeout)
                 async with self.redis.pipeline(transaction=False) as pipe:
-                    pipe.set(health_key, str(self), px=self.idle_timeout)
+                    pipe.set(self._health_key, str(self), px=self.idle_timeout)
                     now = now_ms()
                     pipe.zremrangebyscore(self._results_set, 0, now)
-                    for priority, tasks in self._running_tasks.items():
-                        if tasks:
+                    lib = Streaq(pipe)
+                    expired: dict[str, CommandRequest[tuple[str, ...]]] = {}
+                    for stream, priority in self._stream_priorities.items():
+                        if tasks := self._running_tasks.get(priority):
                             pipe.xclaim(
-                                self._stream_key + priority,
-                                REDIS_GROUP,
-                                self.id,
-                                0,
-                                tasks,
-                                justid=True,
+                                stream, REDIS_GROUP, self.id, 0, tasks, justid=True
                             )
-                    if i:  # producer already does this on startup
-                        lib = Streaq(pipe)
-                        for stream, priority in self._stream_priorities.items():
-                            lib.publish_delayed_tasks(
-                                self._queue_key + priority, stream, now
-                            )
-                    expired = [
-                        pipe.zrange(
-                            self._dead_key + p, 0, now, sortby=PureToken.BYSCORE
+                        lib.publish_delayed_tasks(
+                            self._queue_key + priority, stream, now
                         )
-                        for p in self.priorities
-                    ]
-                # expired dead tasks fail the children they were holding back
+                        expired[priority] = pipe.zrange(
+                            self._dead_key + priority, 0, now, sortby=PureToken.BYSCORE
+                        )
+                    cron = lib.fetch_cron_jobs(
+                        self._cron_schedule_key, self._cron_registry_key, now
+                    )
                 async with self.redis.pipeline(transaction=False) as pipe:
                     lib = Streaq(pipe)
-                    for priority, ids in zip(self.priorities, expired):
+                    _, ready, tabs = await cron
+                    if ready:
+                        self.schedule_cron_jobs(lib, ready, tabs)
+                    # expired dead tasks fail the children they were holding back
+                    for priority, ids in expired.items():
                         for task_id in await ids:
                             lib.purge_task(
                                 self._dead_key + priority,
@@ -722,7 +720,6 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                                 uuid5(NAMESPACE_OID, task_id).hex,
                                 now,
                             )
-                await sleep(timeout)
 
     async def _read_streams_legacy(
         self, count: int, block: int | None = None
@@ -775,9 +772,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         with queue:
             deadline = 0
             while True:
-                # move all ready tasks from delayed to live queue
+                # move ready tasks from delayed to live queue
                 while (remaining := deadline - now_ms()) <= 0:
-                    deadline = await self._promote_delayed_tasks()
+                    deadline = await self._enqueue_scheduled_tasks()
 
                 if (count := self.prefetch - self._count) <= 0:
                     # wait for a consumer to finish or the next deadline to arrive
@@ -844,59 +841,58 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         f"task ⊘ {task_id} abort requested in worker {self.id}"
                     )
 
-    async def schedule_cron_jobs(self, ready: tuple[str, ...]) -> None:
+    def schedule_cron_jobs(
+        self, lib: Streaq, ready: list[str], tabs: list[str | None]
+    ) -> int:
         """
-        Schedules any pending cron jobs for future execution.
+        Queue the next cron occurrences and return the earliest run timestamp.
         """
-        registry = await self.redis.hgetall(self._cron_registry_key)
         logger.debug(f"enqueuing cron jobs in worker {self.id}")
-        async with self.redis.pipeline(transaction=False) as pipe:
-            lib = Streaq(pipe)
-            for fn_name in ready:
-                # protect against removal race
-                if tab := registry.get(fn_name):
-                    ts = self.next_run(tab)
-                    new_id = uuid5(NAMESPACE_OID, fn_name + str(ts)).hex
-                    task = self.registry.get(fn_name)
-                    expire = task.expire if task else None
-                    lib.schedule_cron_job(
-                        self._cron_schedule_key,
-                        self._queue_key + self.priorities[-1],
-                        self._cron_data_key + fn_name,
-                        self._task_key + new_id,
-                        self._schedule_key,
-                        new_id,
-                        ts,
-                        fn_name,
-                        ts - now_ms() + to_ms(expire) if expire else 0,
-                    )
-
-    async def poll_cron_jobs(self) -> None:
-        """
-        Poll for cron jobs that need their next run scheduled.
-        """
-        while start_time := current_time():
-            ready = await self.redis.zrange(
-                self._cron_schedule_key, 0, now_ms(), sortby=PureToken.BYSCORE
+        deadline = _FAR_FUTURE_MS
+        for fn_name, tab in zip(ready, tabs, strict=True):
+            if not tab:
+                continue
+            ts = self.next_run(tab)
+            deadline = min(deadline, ts)
+            new_id = uuid5(NAMESPACE_OID, fn_name + str(ts)).hex
+            task = self.registry.get(fn_name)
+            expire = task.expire if task else None
+            lib.schedule_cron_job(
+                self._cron_schedule_key,
+                self._queue_key + self.priorities[-1],
+                self._cron_data_key + fn_name,
+                self._task_key + new_id,
+                self._schedule_key,
+                new_id,
+                ts,
+                fn_name,
+                ts - now_ms() + to_ms(expire) if expire else 0,
             )
-            if ready:
-                await self.schedule_cron_jobs(ready)
-            await sleep(max(0, 0.5 - current_time() + start_time))
+        return deadline
 
-    async def _promote_delayed_tasks(self) -> int:
+    async def _enqueue_scheduled_tasks(self) -> int:
         now = now_ms()
         async with self.redis.pipeline(transaction=False) as pipe:
             lib = Streaq(pipe)
-            deadlines = [
+            delayed = [
                 lib.publish_delayed_tasks(
                     self._queue_key + priority, self._stream_key + priority, now
                 )
                 for priority in self.priorities
             ]
-        return min(
-            [ts for d in deadlines if (ts := await d) is not None],
-            default=_FAR_FUTURE_MS,
-        )
+            cron = lib.fetch_cron_jobs(
+                self._cron_schedule_key, self._cron_registry_key, now
+            )
+        pending, ready, tabs = await cron
+        deadline = pending if pending is not None else _FAR_FUTURE_MS
+        if ready:
+            async with self.redis.pipeline(transaction=False) as pipe:
+                upcoming = self.schedule_cron_jobs(Streaq(pipe), ready, tabs)
+            deadline = min(deadline, upcoming)
+        for request in delayed:
+            if (ts := await request) is not None:
+                deadline = min(deadline, ts)
+        return deadline
 
     def _store_result(
         self,
@@ -904,18 +900,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         task_id: str,
         raw: str | bytes,
         keep_ms: int | None,
-        aborted: bool = False,
     ) -> None:
         pipe.srem(self._abort_key, [task_id])
-        aborted_key = self._aborted_key + task_id
-        pipe.xadd(
-            aborted_key,
-            {"aborted": int(aborted)},
-            nomkstream=True,
-            trim_strategy=PureToken.MAXLEN,
-            threshold=1,
-        )
-        pipe.expire(aborted_key, 60)
         if keep_ms != 0:
             key = self._results_key + task_id
             pipe.xadd(key, {"data": raw}, trim_strategy=PureToken.MAXLEN, threshold=1)
@@ -970,9 +956,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # parked results must last as long as their DLQ entry
             if park and keep is not None:
                 keep = None if self.dlq_ttl is None else max(keep, to_ms(self.dlq_ttl))
-            self._store_result(
-                pipe, task_id, raw, keep, aborted=isinstance(exc, StreaqCancelled)
-            )
+            self._store_result(pipe, task_id, raw, keep)
             keys = [self._task_key + task_id, self._previous_key + task_id]
             if park:
                 pipe.zadd(
@@ -1405,13 +1389,16 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         enqueue_time: int,
         lib: Streaq | None = None,
     ) -> CommandRequest[None]:
+        lib = lib or self._lib
         task.priority = task.priority or self.priorities[-1]
         expire = to_ms(task.parent.expire or 0)
         if isinstance(task.schedule, str):
             score = self.next_run(task.schedule)
             pipe.set(self._cron_data_key + task.id, data)
             pipe.hset(self._cron_registry_key, {task.id: task.schedule})
-            pipe.zadd(self._cron_schedule_key, {task.id: score})
+            lib.schedule_task(
+                self._cron_schedule_key, self._schedule_key, task.id, score
+            )
         elif task.schedule is not None:
             score = datetime_ms(task.schedule)
         else:
@@ -1422,7 +1409,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         # relative to our clock, not Redis'
         elif expire:
             expire += score - enqueue_time
-        return (lib or self._lib).publish_task(
+        return lib.publish_task(
             self._stream_key + task.priority,
             self._queue_key + task.priority,
             self._task_key + task.id,
@@ -1572,25 +1559,21 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
 
         :return: whether the task was aborted successfully
         """
-        aborted_key = self._aborted_key + task_id
-        cursor = None
         async with self.redis.pipeline(transaction=True) as pipe:
             done = pipe.exists([self._results_key + task_id])
             exists = pipe.exists([self._task_key + task_id])
             running = pipe.sismember(self._running_set, task_id)
             pipe.sadd(self._abort_key, [task_id])
-            if timeout != 0:
-                # hack to create an empty stream
-                cursor = pipe.xadd(
-                    aborted_key,
-                    {"request": 1},
-                    trim_strategy=PureToken.MAXLEN,
-                    threshold=0,
-                )
-                pipe.persist(aborted_key)
-            notification = pipe.xadd(self._notify_key, {"task_id": task_id})
-            pipe.pexpire(self._notify_key, self.idle_timeout)
             now = now_ms()
+            # trim during sustained abort traffic, when the TTL keeps getting renewed
+            notification = pipe.xadd(
+                self._notify_key,
+                {"task_id": task_id},
+                trim_strategy=PureToken.MINID,
+                trim_operator=PureToken.APPROXIMATELY,
+                threshold=f"{now - self.idle_timeout}-0",
+            )
+            pipe.pexpire(self._notify_key, self.idle_timeout)
             lib = Streaq(pipe)
             for priority in self.priorities:
                 lib.schedule_task(
@@ -1608,16 +1591,10 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 notification_id = await notification
                 assert notification_id  # always present
                 pipe.xdel(self._notify_key, [notification_id])
-                if cursor is not None:
-                    pipe.delete([aborted_key])
             return False
-        if cursor is not None and (start := await cursor):
-            entries = await self.redis.xread(
-                {aborted_key: start}, block=to_ms(timeout or 0)
-            )
-            return bool(
-                entries and entries[aborted_key][0].field_values["aborted"] == "1"
-            )
+        with move_on_after(to_seconds(timeout)):
+            result = await self.result_by_id(task_id)
+            return not result.success and isinstance(result.exception, StreaqCancelled)
         return False
 
     async def info_by_id(self, task_id: str) -> TaskInfo | None:
@@ -1859,7 +1836,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         for result in [await d for d in delayed]:
             task_ids_with_scores.extend(result)
 
-        # Sort by score (scheduled time) and apply limit
+        # sort by score (scheduled time) and apply limit
         task_ids_with_scores.sort(key=lambda x: x[1])
         task_ids_with_scores = task_ids_with_scores[:limit]
         ids = [str(t) for t, _ in task_ids_with_scores]
@@ -1872,7 +1849,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         limit: int = 100,
     ) -> list[TaskInfo]:
         priorities = [priority] if priority else self.priorities
-        # Collect queued task IDs from all priority streams
+        # collect queued task IDs from all priority streams
         async with self.redis.pipeline(transaction=True) as pipe:
             infos = [
                 pipe.xinfo_stream(self._stream_key + p, full=True, count=limit)
@@ -1882,14 +1859,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         for info in [await i for i in infos]:
             entries = info["entries"] or ()
             groups = cast(list[dict[str, Any]], info["groups"])
-            # Collect all pending entry IDs (claimed by consumers)
             pending_ids: set[str] = set()
             for group in groups:
                 for pending_entry in group["pending"]:
                     # pending_entry is [entry_id, consumer, idle_time, delivery_count]
                     if pending_entry:
                         pending_ids.add(str(pending_entry[0]))
-            # Queued = entries not in pending (not yet claimed)
             for entry in entries:
                 if entry.identifier not in pending_ids:
                     task_ids.append(str(entry.field_values["task_id"]))

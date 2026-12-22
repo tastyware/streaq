@@ -15,6 +15,7 @@ from uuid import uuid4
 import anyio.lowlevel
 import pytest
 from anyio import (
+    CancelScope,
     Event,
     TaskHandle,
     create_task_group,
@@ -29,6 +30,7 @@ from coredis.connection import TCPLocation
 from streaq import StreaqError, StreaqRetry, TaskStatus, Worker
 from streaq.constants import REDIS_GROUP, REDIS_HEALTH
 from streaq.task import Task, TaskResult
+from streaq.types import Streaq
 from tests.conftest import run_worker, wait_for
 
 NAME_STR = "Freddy"
@@ -46,7 +48,7 @@ async def test_deadline_crossed_during_probe(basic: Worker[None], burst: bool):
     with (
         patch("streaq.worker.now_ms", side_effect=[100, 100, 101, 101]),
         patch.object(
-            basic, "_promote_delayed_tasks", side_effect=[101, StopAsyncIteration]
+            basic, "_enqueue_scheduled_tasks", side_effect=[101, StopAsyncIteration]
         ),
         patch.object(basic, "_read_streams_legacy", return_value=None) as reader,
         pytest.raises(StopAsyncIteration),
@@ -61,7 +63,7 @@ async def test_deadline_during_continuous_reads(basic: Worker[None]):
     with (
         patch("streaq.worker.now_ms", side_effect=[100, 100, 101, 102]),
         patch.object(
-            basic, "_promote_delayed_tasks", side_effect=[102, StopAsyncIteration]
+            basic, "_enqueue_scheduled_tasks", side_effect=[102, StopAsyncIteration]
         ),
         patch.object(
             basic,
@@ -132,14 +134,15 @@ async def test_lifespan(redis_url: str):
 async def test_health_check(redis_url: str):
     worker = Worker(
         redis_url=redis_url,
+        idle_timeout=1,
         redis_kwargs={"decode_responses": True},
         queue_name=uuid4().hex,
     )
     async with run_worker(worker):
-        await sleep(1)
         health_key = f"{worker._prefix}{REDIS_HEALTH}:{worker.id}"
-        worker_health = await worker.redis.get(health_key)
-        assert worker_health is not None
+        assert await worker.redis.exists([health_key])
+        await sleep(1.1)
+        assert await worker.redis.exists([health_key])
 
 
 async def test_queue_size(worker: Worker[None]):
@@ -272,6 +275,48 @@ async def test_reclaim_idle_task(redis_url: str):
 
     async with run_worker(worker2):
         assert (await task.result(10)).success
+
+
+async def test_competing_cron_schedulers(redis_url: str):
+    first = Worker(redis_url=redis_url, queue_name=uuid4().hex)
+    second = Worker(redis_url=redis_url, queue_name=first.queue_name)
+    calls = 0
+
+    @first.task
+    async def job() -> None:
+        nonlocal calls
+        calls += 1
+
+    async with first, second:
+        await first.redis.set(
+            first._cron_data_key + "job", await job.enqueue().serialize(1)
+        )
+        await first.redis.hset(first._cron_registry_key, {"job": "* * * * *"})
+        await first.redis.zadd(first._cron_schedule_key, {"job": 1})
+        # Both workers discover the same occurrence before either advances it.
+        workers = (first, second)
+        batches = [
+            await w._lib.fetch_cron_jobs(w._cron_schedule_key, w._cron_registry_key, 1)
+            for w in workers
+        ]
+        priority = first.priorities[-1]
+        stream = first._stream_key + priority
+        for worker, (_, ready, tabs) in zip(workers, batches, strict=True):
+            assert ready == ["job"]
+            async with worker.redis.pipeline(transaction=False) as pipe:
+                with patch.object(worker, "next_run", return_value=100):
+                    worker.schedule_cron_jobs(Streaq(pipe), ready, tabs)
+            # Promote before the stale write so ZADD can't hide a duplicate task ID.
+            await worker._lib.publish_delayed_tasks(
+                worker._queue_key + priority, stream, 100
+            )
+        assert await first.redis.xlen(stream) == 1
+        await first.unschedule_by_id("job")
+
+    first.burst = True
+    with fail_after(3):
+        await first.run_async()
+    assert calls == 1
 
 
 async def test_change_cron_schedule(redis_url: str):
@@ -444,6 +489,24 @@ async def test_shutdown_wakes_scheduler(basic: Worker[None]):
     async with basic:
         entries = await basic.redis.xrange(basic._schedule_key)
         assert [entry.field_values["timestamp"] for entry in entries] == ["0"]
+
+
+async def test_recover_overdue_cron(worker: Worker[None]):
+    worker.idle_timeout = 100
+    queue = worker._queue_key + worker.priorities[-1]
+    async with worker:
+        # The first job lost its registry entry during unscheduling.
+        await worker.redis.zadd(worker._cron_schedule_key, {"removed": 1, "due": 2})
+        await worker.redis.hset(worker._cron_registry_key, {"due": "0 0 1 1 *"})
+        await worker.redis.set(worker._cron_data_key + "due", "payload")
+        async with create_task_group() as tg:
+            tg.start_soon(worker.housekeeping, CancelScope())
+            await wait_for(lambda: worker.redis.zcard(queue), 1)
+            tg.cancel_scope.cancel()
+        assert await worker.redis.zscore(worker._cron_schedule_key, "removed") == 1
+        assert await worker.redis.zscore(
+            worker._cron_schedule_key, "due"
+        ) == worker.next_run("0 0 1 1 *")
 
 
 async def test_recover_lost_deadline(redis_url: str):
