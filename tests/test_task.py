@@ -19,7 +19,7 @@ from anyio import (
 
 from streaq.constants import REDIS_GROUP
 from streaq.task import TaskStatus
-from streaq.types import ReturnCoroutine, StreaqCancelled, StreaqError, StreaqRetry
+from streaq.types import ReturnCoroutine, StreaqError, StreaqRetry
 from streaq.worker import Worker
 from tests.conftest import run_worker, wait_for
 
@@ -103,7 +103,8 @@ async def test_task_timeout(worker: Worker):
         task = await foobar.enqueue()
         res = await task.result(3)
         assert not res.success
-        assert isinstance(res.exception, TimeoutError)
+        assert not res._aborted
+        assert res.exception.name == "TimeoutError"
 
 
 async def test_task_timeout_retries(worker: Worker):
@@ -231,7 +232,7 @@ async def test_task_failure(worker: Worker):
         task = await foobar.enqueue()
         res = await task.result(3)
         assert not res.success
-        assert isinstance(res.exception, Exception)
+        assert res.exception.name == "Exception"
         with pytest.raises(StreaqError):
             _ = res.result
 
@@ -261,7 +262,7 @@ async def test_task_max_retries(worker: Worker):
         res = await task.result(3)
         assert res is not None
         assert not res.success
-        assert isinstance(res.exception, StreaqError)
+        assert res.exception.name == StreaqError.__qualname__
 
 
 async def test_task_failed_abort(worker: Worker):
@@ -311,7 +312,7 @@ async def test_task_dependency_failed(worker: Worker):
         task = await foobar.enqueue().then(do_nothing)()
         res = await task.result(3)
         assert not res.success
-        assert isinstance(res.exception, StreaqError)
+        assert res.exception.name == StreaqError.__qualname__
 
 
 async def test_task_dependency_aborted(worker: Worker):
@@ -325,7 +326,7 @@ async def test_task_dependency_aborted(worker: Worker):
     async with run_worker(worker):
         res = await task.result(3)
         assert not res.success
-        assert isinstance(res.exception, StreaqError)
+        assert res._aborted
 
 
 async def test_sync_task(worker: Worker):
@@ -373,8 +374,8 @@ async def test_chained_failed_dependencies(worker: Worker):
         assert await task.abort(3)
         res1 = await dep1.result(3)
         res2 = await dep2.result(3)
-        assert not res1.success and isinstance(res1.exception, StreaqError)
-        assert not res2.success and isinstance(res2.exception, StreaqError)
+        assert not res1.success and res1.exception.name == StreaqError.__qualname__
+        assert not res2.success and res2.exception.name == StreaqError.__qualname__
 
 
 async def test_task_priorities(redis_url: str):
@@ -718,7 +719,7 @@ async def test_abort_burst(worker: Worker, monkeypatch: pytest.MonkeyPatch):
         assert 0 < await worker.redis.pttl(worker._notify_key) <= worker.idle_timeout
         ready.set()
         for task in tasks:
-            assert isinstance((await task.result(3)).exception, StreaqCancelled)
+            assert (await task.result(3))._aborted
         release.set()
         assert (await survivor.result(3)).success
 
@@ -746,7 +747,7 @@ async def test_abort_during_claim(worker: Worker, monkeypatch: pytest.MonkeyPatc
             await task.abort(timeout=0)
             await wait_for(lambda: scope.cancel_called)
             resume.set()
-            assert isinstance((await task.result(3)).exception, StreaqCancelled)
+            assert (await task.result(3))._aborted
         assert task.id not in worker._cancel_scopes
 
 
@@ -761,7 +762,7 @@ async def test_abort_during_retry(worker: Worker):
 
     async with run_worker(worker):
         task = await retry.enqueue()
-        assert isinstance((await task.result(3)).exception, StreaqCancelled)
+        assert (await task.result(3))._aborted
 
 
 async def test_schedule_notifications(worker: Worker):
@@ -823,7 +824,7 @@ async def test_abort_after_retry(worker: Worker):
         await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
         assert await task.abort(3)
         await wait_for(lambda: worker.redis.xlen(worker._schedule_key), 0)
-        assert isinstance((await task.result(3)).exception, StreaqCancelled)
+        assert (await task.result(3))._aborted
 
 
 async def test_abort_delayed(worker: Worker):
@@ -834,7 +835,7 @@ async def test_abort_delayed(worker: Worker):
     async with run_worker(worker):
         task = await foobar.enqueue().start(delay=10)
         assert await task.abort(3)
-        assert isinstance((await task.result(3)).exception, StreaqCancelled)
+        assert (await task.result(3))._aborted
 
 
 async def test_task_expired(worker: Worker):
@@ -848,7 +849,7 @@ async def test_task_expired(worker: Worker):
 
     async with run_worker(worker):
         res = await task.result(3)
-        assert not res.success and isinstance(res.exception, StreaqError)
+        assert not res.success and res.exception.name == StreaqError.__qualname__
         await wait_for(lambda: task.id not in worker._cancel_scopes)
 
 

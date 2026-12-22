@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from threading import Lock
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -27,7 +28,7 @@ from anyio import (
 from coredis import ClusterConnectionPool, ConnectionPool, RedisCluster
 from coredis.connection import TCPLocation
 
-from streaq import StreaqError, StreaqRetry, TaskStatus, Worker
+from streaq import StreaqError, StreaqRetry, TaskFailed, TaskStatus, Worker
 from streaq.constants import REDIS_GROUP, REDIS_HEALTH
 from streaq.task import Task, TaskResult
 from streaq.types import Streaq
@@ -179,6 +180,66 @@ async def test_bad_deserializer(redis_url: str):
         task = await foobar.enqueue()
         with pytest.raises(StreaqError):
             await task.result(3)
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+async def test_unserializable_result(basic: Worker[None], use_json: bool):
+    if use_json:
+        basic.serializer, basic.deserializer = json.dumps, json.loads
+
+    @basic.task
+    async def bad_result() -> Any:
+        return Lock()
+
+    @basic.task
+    async def bad_exception() -> None:
+        raise ValueError(Lock())
+
+    @basic.task
+    async def good() -> int:
+        return 42
+
+    async with run_worker(basic):
+        result = await (await bad_result.enqueue()).result(3)
+        with pytest.raises(TaskFailed, match="Failed to serialize data"):
+            raise result.exception
+
+        failed = await (await bad_exception.enqueue()).result(3)
+        assert failed.exception.module == "builtins"
+        assert failed.exception.name == "ValueError"
+        assert "lock" in failed.exception.message
+        with pytest.raises(TaskFailed, match="^ValueError: .*lock"):
+            raise failed.exception
+
+        assert (await (await good.enqueue()).result(3)).result == 42
+
+
+async def test_task_failed_exception(basic: Worker[None]):
+    class InvalidStatus(Exception):
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        def __str__(self) -> str:
+            return f"Unexpected status: {self.status}"
+
+    @basic.task
+    async def bad_status() -> None:
+        raise InvalidStatus(503)
+
+    @basic.task
+    async def bad_encoding() -> None:
+        b"\xff".decode()
+
+    async with run_worker(basic):
+        result = await (await bad_status.enqueue()).result(3)
+        assert result.exception.module == __name__
+        assert result.exception.name == InvalidStatus.__qualname__
+        assert (
+            str(result.exception)
+            == f"{__name__}.{InvalidStatus.__qualname__}: Unexpected status: 503"
+        )
+        result = await (await bad_encoding.enqueue()).result(3)
+        assert str(result.exception).startswith("UnicodeDecodeError: ")
 
 
 async def test_custom_serializer(worker: Worker[None]):
@@ -394,7 +455,7 @@ async def test_corrupt_signed_data(redis_url: str):
 
     async with run_worker(worker):
         res = await task.result(5)
-        assert not res.success and isinstance(res.exception, StreaqError)
+        assert not res.success and res.exception.name == StreaqError.__qualname__
 
 
 async def test_enqueue_many(worker: Worker[None]):
@@ -881,7 +942,7 @@ async def test_dlq_parks_bad_payload(worker: Worker):
     worker.serializer, worker.deserializer = pickle.dumps, pickle.loads
     async with run_worker(worker):
         res = await task.result(5)
-        assert not res.success and isinstance(res.exception, StreaqError)
+        assert not res.success and res.exception.name == StreaqError.__qualname__
         assert await task.status() == TaskStatus.DEAD
 
 
@@ -1183,7 +1244,7 @@ async def test_requeue_purge_not_dead(worker: Worker):
 async def test_abort_and_failure_counters(worker: Worker):
     @worker.task
     async def boom() -> None:
-        raise ValueError("nope")
+        raise StreaqError("Task aborted by user!")
 
     @worker.task
     async def sleeper(time: int) -> None:
@@ -1193,7 +1254,7 @@ async def test_abort_and_failure_counters(worker: Worker):
         failed = await boom.enqueue()
         running = await sleeper.enqueue(5)
         delayed = await sleeper.enqueue(0).start(delay=10)
-        await failed.result(5)
+        assert not (await failed.result(5))._aborted
         await sleep(1)
         assert await running.abort(3)
         assert await delayed.abort(3)

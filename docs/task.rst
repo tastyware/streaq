@@ -167,7 +167,7 @@ The ``TaskResult`` object contains information about the task, such as start/end
 Task exceptions
 ---------------
 
-If an exception occurs while performing the task, the ``TaskResult.success`` flag will be set to ``False`` and the exception object will be available in the ``TaskResult.exception`` property:
+If an exception occurs while performing the task, the ``TaskResult.success`` flag will be set to ``False`` and a ``TaskFailed`` object with exception information will be available in the ``TaskResult.exception`` property:
 
 .. code-block:: python
 
@@ -176,23 +176,6 @@ If an exception occurs while performing the task, the ``TaskResult.success`` fla
 
         if not result.success:
             print(result.exception)
-
-.. important::
-
-    If you're using the default serializer (pickle), the exception object won't contain traceback information, since pickle doesn't natively support serializing traceback objects — this information will be lost during serialization and deserialization.
-
-    To keep the full traceback details for exceptions, you can use the `python-tblib <https://github.com/ionelmc/python-tblib>`_ package. This package makes it easy to serialize traceback objects with pickle. In most cases just two lines of code are needed to add this support:
-
-    .. code-block:: python
-
-        from tblib import pickling_support
-
-        # Declare your custom exceptions
-        class MyException(Exception): ...
-
-        # Finally, install tblib
-        pickling_support.install()
-
 
 Task context
 ------------

@@ -99,7 +99,6 @@ from streaq.types import (
     ReadStreamsCallback,
     StreamMessage,
     Streaq,
-    StreaqCancelled,
     StreaqError,
     StreaqRetry,
     SyncCron,
@@ -107,6 +106,7 @@ from streaq.types import (
     T,
     TaskData,
     TaskDecorator,
+    TaskFailed,
     is_async_task,
 )
 from streaq.utils import datetime_ms, now_ms, to_ms, to_seconds
@@ -922,7 +922,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         ttl: timedelta | int | None = 300,
         child: str | None = None,
         args: tuple[Any, ...] | None = None,
-        reason: str = "failed",
+        aborted: bool = False,
         park: bool = True,
         fails_over: bool = False,
         unknown_child: bool = False,
@@ -932,12 +932,18 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         """
         now = now_ms()
         task_id = msg["task_id"]
+        exc_type = type(exc)
         data = {
             "f": fn_name,
             "ct": created_time,
             "et": int(msg["enqueue_time"]),
             "s": False,
-            "r": exc,
+            "a": aborted,
+            "r": {
+                "type": exc_type.__qualname__,
+                "module": exc_type.__module__,
+                "message": str(exc),
+            },
             "st": start_time or now,
             "ft": now,
             "t": tries,
@@ -945,9 +951,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         }
         raw = await self.serialize(data)
         previous = await self.serialize(args) if child and args is not None else None
-        self.counters[reason] += 1
+        self.counters["aborted" if aborted else "failed"] += 1
         # fallbacks handle the failure, so there's nothing to park
-        park = park and self.dlq_ttl != 0 and not fails_over
+        park = park and not aborted and self.dlq_ttl != 0 and not fails_over
 
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.delete([self._retry_key + task_id])
@@ -1011,6 +1017,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         child: str | None,
         args: tuple[Any, ...] | None,
         fails_over: bool = False,
+        aborted: bool = False,
     ) -> None:
         """
         Cleanup for a task that executed successfully or will be retried.
@@ -1018,8 +1025,28 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         task_id = msg["task_id"]
         stream_key = self._stream_key + msg["priority"]
         if finish:
-            if not success:
-                aborted = isinstance(return_value, StreaqCancelled)
+            result = previous = None
+            if success:
+                data = {
+                    "f": fn_name,
+                    "ct": created_time,
+                    "et": int(msg["enqueue_time"]),
+                    "s": success,
+                    "r": return_value,
+                    "st": start_time,
+                    "ft": finish_time,
+                    "t": tries,
+                    "w": self.id,
+                }
+                try:
+                    result = await self.serialize(data)
+                    if child:
+                        previous = await self.serialize((return_value,))
+                except StreaqError as exc:
+                    logger.exception(f"Failed to serialize result for task {task_id}!")
+                    return_value = exc
+                    result = None
+            if result is None:
                 return await self.fail_task(
                     msg,
                     return_value,
@@ -1030,22 +1057,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                     ttl=ttl,
                     child=child,
                     args=args,
-                    reason="aborted" if aborted else "failed",
-                    park=not aborted,
+                    aborted=aborted,
                     fails_over=fails_over,
                 )
-            data = {
-                "f": fn_name,
-                "ct": created_time,
-                "et": int(msg["enqueue_time"]),
-                "s": success,
-                "r": return_value,
-                "st": start_time,
-                "ft": finish_time,
-                "t": tries,
-                "w": self.id,
-            }
-            result = await self.serialize(data)
 
             async with self.redis.pipeline(transaction=True) as pipe:
                 self._release_task(pipe, msg)
@@ -1063,12 +1077,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 if not silent:
                     output = shorten(str(return_value), width=32)
                     logger.info(f"task {fn_name} ■ {task_id} ← {output}")
-                if child:
+                if child and previous is not None:
                     logger.info(f"↳ dependent {child} triggered")
-                    pipe.set(
-                        self._previous_key + child,
-                        await self.serialize((return_value,)),
-                    )
+                    pipe.set(self._previous_key + child, previous)
                     pipe.srem(self._depends_set, [child])
                     pipe.xadd(
                         stream_key,
@@ -1132,7 +1143,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             logger.warning(f"task ↩ {task_id} reclaimed from worker {self.id}")
             self.counters["relinquished"] += 1
             return None
-        aborted = await _aborted
+        abort_requested = await _aborted
         raw, _previous = await payloads
         if not raw:
             logger.error(f"task † {task_id} expired")
@@ -1172,7 +1183,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 fails_over=fails_over,
             )
 
-        if aborted:
+        if abort_requested:
             scope.cancel("Task aborted prior to run!")
         if task.max_tries and task_try > task.max_tries:
             if not task.silent:
@@ -1227,6 +1238,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         task_context = task.build_context(task_id, task_try)
         kwargs = data["k"]
         start_time = now_ms()
+        aborted = False
         success, done, schedule = True, True, None
         # apply middlewares in reverse order
         wrapped = task.runner
@@ -1273,8 +1285,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # there are 3 reasons this could happen
             if scope.cancelled_caught:
                 # this was the result of an abort() call
-                if task_id not in self._cancel_scopes or aborted:
-                    result = StreaqCancelled("Task aborted by user!")
+                if task_id not in self._cancel_scopes or abort_requested:
+                    aborted = True
+                    result = StreaqError("Task aborted by user!")
                     success, done = False, True
                     if not task.silent:
                         logger.info(f"task {task.fn_name} ⊘ {task_id} aborted")
@@ -1319,6 +1332,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             await self.finish_task(
                 msg,
                 finish=done,
+                aborted=aborted,
                 schedule=schedule,
                 return_value=result,
                 start_time=start_time,
@@ -1533,6 +1547,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self, task_id: str, raw: str | bytes
     ) -> TaskResult[Any]:
         data = await self.deserialize(raw)
+        result = data["r"]
+        if not data["s"]:
+            result = TaskFailed(result["module"], result["type"], result["message"])
         return TaskResult(
             task_id=task_id,
             fn_name=data["f"],
@@ -1543,7 +1560,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             finish_time=data["ft"],
             tries=data["t"],
             worker_id=data["w"],
-            _result=data["r"],
+            _result=result,
+            _aborted=data.get("a", False),
         )
 
     async def abort_by_id(
@@ -1594,7 +1612,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             return False
         with move_on_after(to_seconds(timeout)):
             result = await self.result_by_id(task_id)
-            return not result.success and isinstance(result.exception, StreaqCancelled)
+            return result._aborted
         return False
 
     async def info_by_id(self, task_id: str) -> TaskInfo | None:

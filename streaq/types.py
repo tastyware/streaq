@@ -45,10 +45,20 @@ class StreaqError(Exception):
     """
 
 
-class StreaqCancelled(StreaqError):
+class TaskFailed(StreaqError):
     """
-    Raised when tasks are aborted.
+    An exception raised by a task, described by its module, name and message.
     """
+
+    def __init__(self, module: str, name: str, message: str) -> None:
+        super().__init__(module, name, message)
+        self.module = module
+        self.name = name
+        self.message = message
+
+    def __str__(self) -> str:
+        name = self.name if self.module == "builtins" else f"{self.module}.{self.name}"
+        return f"{name}: {self.message}" if self.message else name
 
 
 class StreaqRetry(StreaqError):
