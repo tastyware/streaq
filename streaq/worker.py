@@ -7,7 +7,12 @@ import pickle
 import signal
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    suppress,
+)
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
@@ -32,6 +37,7 @@ from anyio import (
     sleep,
 )
 from anyio.abc import TaskStatus as AnyStatus
+from anyio.lowlevel import checkpoint_if_cancelled
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from coredis import (
     ClusterConnectionPool,
@@ -46,17 +52,17 @@ from coredis.commands import CommandRequest
 from coredis.connection import TCPLocation
 from coredis.exceptions import RedisError, StreamConsumerGroupError
 from coredis.response.types import ScoredMember
-from crontab import CronTab
+from cronsim import CronSim
 
 from streaq import logger
 from streaq.constants import (
-    REDIS_ABORT,
-    REDIS_CHANNEL,
+    REDIS_ABORT_SET,
     REDIS_CRON,
     REDIS_DEAD,
     REDIS_DEPENDS_SET,
     REDIS_GROUP,
     REDIS_HEALTH,
+    REDIS_NOTIFY,
     REDIS_PREFIX,
     REDIS_PREVIOUS,
     REDIS_QUEUE,
@@ -64,6 +70,7 @@ from streaq.constants import (
     REDIS_RESULTS_SET,
     REDIS_RETRY,
     REDIS_RUNNING_SET,
+    REDIS_SCHEDULE,
     REDIS_STREAM,
     REDIS_TASK,
     UTILITIES_FILTER,
@@ -92,7 +99,6 @@ from streaq.types import (
     ReadStreamsCallback,
     StreamMessage,
     Streaq,
-    StreaqCancelled,
     StreaqError,
     StreaqRetry,
     SyncCron,
@@ -100,6 +106,7 @@ from streaq.types import (
     T,
     TaskData,
     TaskDecorator,
+    TaskFailed,
     is_async_task,
 )
 from streaq.utils import datetime_ms, now_ms, to_ms, to_seconds
@@ -113,6 +120,7 @@ async def _lifespan() -> AsyncGenerator[Any]:
 async def _placeholder() -> None: ...
 
 
+_FAR_FUTURE_MS = int(1e14)  # Nov 16, 5138
 _worker_context = ContextVar[Any]("_worker_context")
 
 
@@ -269,7 +277,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._async_serializer = inspect.iscoroutinefunction(serializer)
         self._async_deserializer = inspect.iscoroutinefunction(deserializer)
         self._count = 0
-        self._stream_empty = False
+        self._stream_empty_until = 0
         # precalculate Redis prefixes
         major_version = VERSION.split(".")[0]
         self._prefix = REDIS_PREFIX + f"v{major_version}:" + self.queue_name
@@ -277,19 +285,27 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self._cron_registry_key = self._prefix + REDIS_CRON + "jobs"
         self._cron_schedule_key = self._prefix + REDIS_CRON + "schedule"
         self._queue_key = self._prefix + REDIS_QUEUE
+        self._schedule_key = self._prefix + REDIS_SCHEDULE
         self._stream_key = self._prefix + REDIS_STREAM
+        self._health_key = f"{self._prefix}{REDIS_HEALTH}:{self.id}"
         self._dead_key = self._prefix + REDIS_DEAD
         self._task_key = self._prefix + REDIS_TASK
         self._results_key = self._prefix + REDIS_RESULT
-        self._abort_key = self._prefix + REDIS_ABORT
-        self._channel_key = self._prefix + REDIS_CHANNEL
+        self._abort_key = self._prefix + REDIS_ABORT_SET
+        # for notifications that should wake all workers (but never require effort from
+        # all workers, to avoid a thundering herd)
+        self._notify_key = self._prefix + REDIS_NOTIFY
+        self._notify_cursor = "0-0"
         self._previous_key = self._prefix + REDIS_PREVIOUS
         self._results_set = self._prefix + REDIS_RESULTS_SET
         self._retry_key = self._prefix + REDIS_RETRY
         self._running_set = self._prefix + REDIS_RUNNING_SET
         self._depends_set = self._prefix + REDIS_DEPENDS_SET
         self._supports_max_count = False
-        self._streams = {self._stream_key + p: ">" for p in self.priorities}
+        self._stream_priorities = {self._stream_key + p: p for p in self.priorities}
+        self._streams = dict.fromkeys(
+            (self._schedule_key, *self._stream_priorities), ">"
+        )
         self._filter: AsyncRegisteredTask[..., list[Any]] = AsyncRegisteredTask(
             fn=partial(_filter, self),
             fn_name=UTILITIES_FILTER,
@@ -561,9 +577,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             tasks: list[Task[Any, Any]] = []
             async with self.redis.pipeline(transaction=False) as pipe:
                 # create consumer group if it doesn't exist
-                Streaq(pipe).create_groups(
-                    self._stream_key, REDIS_GROUP, *self.priorities
-                )
+                lib = Streaq(pipe)
+                lib.create_groups(REDIS_GROUP, *self._streams)
                 # initial cron schedules
                 for cj in self.registry.values():
                     if not cj.crontab:
@@ -577,28 +592,33 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         self._cron_data_key + cj.fn_name, await task.serialize(now)
                     )
                     pipe.hset(self._cron_registry_key, {cj.fn_name: cj.crontab})
-                    pipe.zadd(self._cron_schedule_key, {cj.fn_name: ts})
+                    lib.schedule_task(
+                        self._cron_schedule_key, self._schedule_key, cj.fn_name, ts
+                    )
+                pipe.set(self._health_key, str(self), px=self.idle_timeout)
             await self.enqueue_many(tasks)
             start_time = current_time()
             send, receive = create_memory_object_stream[StreamMessage](
                 max_buffer_size=self.prefetch
             )
 
-            # start tasks
             try:
                 async with create_task_group() as tg:
                     # register signal handler
                     tg.start_soon(self.signal_handler, tg.cancel_scope)
                     scope = CancelScope(shield=True)
-                    tg.start_soon(self.renew_idle_timeouts, scope)
+                    tg.start_soon(self.housekeeping, scope)
                     limiter = await tg.start(
                         self.run_consumers, receive, scope, tg.cancel_scope
                     )
-                    tg.start_soon(self.schedule_delayed_tasks)
+                    tg.start_soon(self.listen_for_aborts)
                     tg.start_soon(self.producer, send, limiter, tg.cancel_scope)
                     task_status.started()
                     self._running = True
             finally:
+                with move_on_after(3, shield=True), suppress(RedisError):
+                    # try to wake another worker to rediscover the next deadline
+                    await self.redis.xadd(self._schedule_key, {"timestamp": 0})
                 run_time = to_ms(current_time() - start_time)
                 logger.info(f"shutdown {self!s} after {run_time}ms")
 
@@ -614,10 +634,20 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         with queue:
             async for msg in queue:
                 async with limiter:
-                    await self.run_task(msg)
+                    task_id = msg["task_id"]
+                    _scope = self._cancel_scopes[task_id] = CancelScope(shield=True)
+                    try:
+                        await self.run_task(msg, _scope)
+                    finally:
+                        self._cancel_scopes.pop(task_id, None)
+
                 self._count -= 1
                 # wrap things up if we burstin'
-                if self.burst and self._stream_empty and self._count == 0:
+                if (
+                    self.burst
+                    and self._count == 0
+                    and now_ms() < self._stream_empty_until
+                ):
                     scope.cancel("No tasks left for worker with --burst")
                     return
 
@@ -644,42 +674,43 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # don't cancel renewal task until consumers finish
             renew_scope.cancel()
 
-    async def renew_idle_timeouts(self, scope: CancelScope) -> None:
+    async def housekeeping(self, scope: CancelScope) -> None:
         """
-        Periodically renew idle timeout for running tasks.
-
-        This allows the queue to be resilient to sudden shutdowns. Additionally marks
-        worker as healthy.
+        Periodically renew idle timeout for running tasks, mark this worker healthy, and
+        recover overdue tasks if another worker exits.
         """
         timeout = self.idle_timeout / 1000 * 0.9  # 10% buffer
-        health_key = f"{self._prefix}{REDIS_HEALTH}:{self.id}"
         # prevent cancellation until consumers finish
         with scope:
             while True:
+                await sleep(timeout)
                 async with self.redis.pipeline(transaction=False) as pipe:
-                    pipe.set(health_key, str(self), px=self.idle_timeout)
+                    pipe.set(self._health_key, str(self), px=self.idle_timeout)
                     now = now_ms()
                     pipe.zremrangebyscore(self._results_set, 0, now)
-                    for priority, tasks in self._running_tasks.items():
-                        if tasks:
+                    lib = Streaq(pipe)
+                    expired: dict[str, CommandRequest[tuple[str, ...]]] = {}
+                    for stream, priority in self._stream_priorities.items():
+                        if tasks := self._running_tasks.get(priority):
                             pipe.xclaim(
-                                self._stream_key + priority,
-                                REDIS_GROUP,
-                                self.id,
-                                0,
-                                tasks,
-                                justid=True,
+                                stream, REDIS_GROUP, self.id, 0, tasks, justid=True
                             )
-                    expired = [
-                        pipe.zrange(
-                            self._dead_key + p, 0, now, sortby=PureToken.BYSCORE
+                        lib.publish_delayed_tasks(
+                            self._queue_key + priority, stream, now
                         )
-                        for p in self.priorities
-                    ]
-                # expired dead tasks fail the children they were holding back
+                        expired[priority] = pipe.zrange(
+                            self._dead_key + priority, 0, now, sortby=PureToken.BYSCORE
+                        )
+                    cron = lib.fetch_cron_jobs(
+                        self._cron_schedule_key, self._cron_registry_key, now
+                    )
                 async with self.redis.pipeline(transaction=False) as pipe:
                     lib = Streaq(pipe)
-                    for priority, ids in zip(self.priorities, expired):
+                    _, ready, tabs = await cron
+                    if ready:
+                        self.schedule_cron_jobs(lib, ready, tabs)
+                    # expired dead tasks fail the children they were holding back
+                    for priority, ids in expired.items():
                         for task_id in await ids:
                             lib.purge_task(
                                 self._dead_key + priority,
@@ -689,36 +720,34 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                                 uuid5(NAMESPACE_OID, task_id).hex,
                                 now,
                             )
-                await sleep(timeout)
 
     async def _read_streams_legacy(
-        self, count: int, block: bool = False
+        self, count: int, block: int | None = None
     ) -> Entries:  # pragma: gated cover[xreadgroup-no-max-count]
-        if block:
+        if block is not None:
             return await self.redis.xreadgroup(
                 REDIS_GROUP,
                 self.id,
                 self._streams,
-                block=self.idle_timeout,
+                block=block,
                 count=count,
             )
         return await self._lib.read_streams(
-            self._stream_key,
             REDIS_GROUP,
             self.id,
             count,
             self.idle_timeout,
-            *self.priorities,
+            *self._streams,
         ).transform(ReadStreamsCallback())
 
     async def _read_streams_max_count(
-        self, count: int, block: bool = False
+        self, count: int, block: int | None = None
     ) -> Entries:  # pragma: gated cover[xreadgroup-max-count]
         return await self.redis.xreadgroup(
             REDIS_GROUP,
             self.id,
             self._streams,
-            block=self.idle_timeout if block else None,
+            block=block,
             claim=self.idle_timeout,
             max_count=count,
         )
@@ -730,9 +759,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         scope: CancelScope,
     ) -> None:
         """
-        Listen for new or stale tasks from the stream and add them to the queue.
+        Listen for new or stale tasks from the stream and add them to the queue; listen
+        for ready scheduled tasks and move them from the delayed to the live queue.
         """
-        stream_priorities = {self._stream_key + p: p for p in self.priorities}
         if self._supports_max_count:  # pragma: gated cover[xreadgroup-max-count]
             reader = self._read_streams_max_count
             probe_first = self.burst
@@ -741,96 +770,146 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             probe_first = True
 
         with queue:
+            deadline = 0
             while True:
-                # calculate how many messages to fetch to fill the buffer
+                # move ready tasks from delayed to live queue
+                while (remaining := deadline - now_ms()) <= 0:
+                    deadline = await self._enqueue_scheduled_tasks()
+
                 if (count := self.prefetch - self._count) <= 0:
-                    # acquire and release immediately, triggers when a task finishes
-                    async with limiter:
-                        count = self.prefetch - self._count
-                # fetch new messages
-                if count > 0:
-                    # non-blocking first
-                    entries = await reader(count) if probe_first else None
+                    # wait for a consumer to finish or the next deadline to arrive
+                    with move_on_after(min(self.idle_timeout, remaining) / 1000):
+                        async with limiter:
+                            pass
+                    continue  # refresh deadline
+
+                entries = await reader(count) if probe_first else None
+                if not entries:
+                    if probe_first:
+                        remaining = deadline - now_ms()
+                        if self.burst and self._count == 0 and remaining > 0:
+                            scope.cancel("No tasks left for worker with --burst")
+                            return
+                        self._stream_empty_until = deadline
+                    if remaining > 0:
+                        block = min(self.idle_timeout, remaining)
+                        entries = await reader(count, block=block)
                     if not entries:
-                        if probe_first:
-                            # wrap things up if we burstin'
-                            if self.burst and self._count == 0:
-                                scope.cancel("No tasks left for worker with --burst")
-                                return
-                            self._stream_empty = True
-                        # again, but blocking this time
-                        entries = await reader(count, block=True)
-                    self._stream_empty = not entries
-                    if entries:
-                        for stream, msgs in entries.items():
-                            priority = stream_priorities[stream]
-                            self._count += len(msgs)
-                            for msg_id, msg, _, _ in msgs:
-                                # this will succeed since we manually compute quantity
-                                msg["message_id"] = msg_id
-                                msg["priority"] = priority
-                                queue.send_nowait(msg)  # type: ignore
+                        continue  # refresh deadline
 
-    def abort_tasks(self, tasks: set[str]) -> None:
-        """
-        Aborts tasks scheduled for abortion if they're present on this worker.
-        """
-        for task_id in tasks:
-            if scope := self._cancel_scopes.pop(task_id, None):
-                scope.cancel("Task aborted by user")
-                logger.debug(
-                    f"task ⊘ {task_id} marked for abortion in worker {self.id}"
-                )
+                self._stream_empty_until = 0
+                # check if scheduling notifications have updated our deadline
+                if scheduled := entries.pop(self._schedule_key, None):
+                    ids: list[str | bytes] = []
+                    for m in scheduled:
+                        if (ts := int(m.field_values["timestamp"])) < deadline:
+                            deadline = ts
+                        ids.append(m.identifier)
+                    if (
+                        self._supports_max_count
+                    ):  # pragma: gated cover[xreadgroup-max-count]
+                        await self.redis.xackdel(self._schedule_key, REDIS_GROUP, ids)
+                    else:  # pragma: gated cover[xreadgroup-no-max-count]
+                        async with self.redis.pipeline(transaction=False) as pipe:
+                            pipe.xack(self._schedule_key, REDIS_GROUP, ids)
+                            pipe.xdel(self._schedule_key, ids)
+                # start up tasks we fetched!
+                for stream, msgs in entries.items():
+                    priority = self._stream_priorities[stream]
+                    self._count += len(msgs)
+                    for msg_id, msg, _, _ in msgs:
+                        msg["message_id"] = msg_id
+                        msg["priority"] = priority
+                        queue.send_nowait(msg)  # type: ignore
 
-    async def schedule_cron_jobs(self, ready: tuple[str, ...]) -> None:
+    async def listen_for_aborts(self) -> None:
         """
-        Schedules any pending cron jobs for future execution.
-        """
-        registry = await self.redis.hgetall(self._cron_registry_key)
-        logger.debug(f"enqueuing cron jobs in worker {self.id}")
-        async with self.redis.pipeline(transaction=False) as pipe:
-            lib = Streaq(pipe)
-            for fn_name in ready:
-                # protect against removal race
-                if tab := registry.get(fn_name):
-                    ts = self.next_run(tab)
-                    new_id = uuid5(NAMESPACE_OID, fn_name + str(ts)).hex
-                    task = self.registry.get(fn_name)
-                    expire = task.expire if task else None
-                    lib.schedule_cron_job(
-                        self._cron_schedule_key,
-                        self._queue_key + self.priorities[-1],
-                        self._cron_data_key + fn_name,
-                        self._task_key + new_id,
-                        new_id,
-                        ts,
-                        fn_name,
-                        ts - now_ms() + to_ms(expire) if expire else 0,
-                    )
-
-    async def schedule_delayed_tasks(self) -> None:
-        """
-        Schedule delayed tasks and cron jobs, then cancel aborted tasks.
+        Cancel aborted tasks present on this worker.
         """
         while True:
-            start_time = current_time()
-            async with self.redis.pipeline(transaction=False) as pipe:
-                now = now_ms()
-                lib = Streaq(pipe)
-                for priority in self.priorities:
-                    lib.publish_delayed_tasks(
-                        self._queue_key + priority, self._stream_key + priority, now
+            entries = await self.redis.xread(
+                {self._notify_key: self._notify_cursor}, block=0
+            )
+            assert entries  # always True
+            aborted = entries[self._notify_key]
+            self._notify_cursor = aborted[-1].identifier
+            for msg in aborted:
+                task_id = cast(str, msg.field_values["task_id"])
+                if scope := self._cancel_scopes.pop(task_id, None):
+                    scope.cancel("Task aborted by user")
+                    logger.debug(
+                        f"task ⊘ {task_id} abort requested in worker {self.id}"
                     )
-                aborted = pipe.smembers(self._abort_key)
-                cron_jobs = pipe.zrange(
-                    self._cron_schedule_key, 0, now, sortby=PureToken.BYSCORE
+
+    def schedule_cron_jobs(
+        self, lib: Streaq, ready: list[str], tabs: list[str | None]
+    ) -> int:
+        """
+        Queue the next cron occurrences and return the earliest run timestamp.
+        """
+        logger.debug(f"enqueuing cron jobs in worker {self.id}")
+        deadline = _FAR_FUTURE_MS
+        for fn_name, tab in zip(ready, tabs, strict=True):
+            if not tab:
+                continue
+            ts = self.next_run(tab)
+            deadline = min(deadline, ts)
+            new_id = uuid5(NAMESPACE_OID, fn_name + str(ts)).hex
+            task = self.registry.get(fn_name)
+            expire = task.expire if task else None
+            lib.schedule_cron_job(
+                self._cron_schedule_key,
+                self._queue_key + self.priorities[-1],
+                self._cron_data_key + fn_name,
+                self._task_key + new_id,
+                self._schedule_key,
+                new_id,
+                ts,
+                fn_name,
+                ts - now_ms() + to_ms(expire) if expire else 0,
+            )
+        return deadline
+
+    async def _enqueue_scheduled_tasks(self) -> int:
+        now = now_ms()
+        async with self.redis.pipeline(transaction=False) as pipe:
+            lib = Streaq(pipe)
+            delayed = [
+                lib.publish_delayed_tasks(
+                    self._queue_key + priority, self._stream_key + priority, now
                 )
-            # aborted tasks
-            self.abort_tasks(await aborted)
-            # cron jobs
-            if ready := await cron_jobs:
-                await self.schedule_cron_jobs(ready)
-            await sleep(max(0, 0.5 - current_time() + start_time))
+                for priority in self.priorities
+            ]
+            cron = lib.fetch_cron_jobs(
+                self._cron_schedule_key, self._cron_registry_key, now
+            )
+        pending, ready, tabs = await cron
+        deadline = pending if pending is not None else _FAR_FUTURE_MS
+        if ready:
+            async with self.redis.pipeline(transaction=False) as pipe:
+                upcoming = self.schedule_cron_jobs(Streaq(pipe), ready, tabs)
+            deadline = min(deadline, upcoming)
+        for request in delayed:
+            if (ts := await request) is not None:
+                deadline = min(deadline, ts)
+        return deadline
+
+    def _store_result(
+        self,
+        pipe: Client[str],
+        task_id: str,
+        raw: str | bytes,
+        keep_ms: int | None,
+    ) -> None:
+        pipe.srem(self._abort_key, [task_id])
+        if keep_ms != 0:
+            key = self._results_key + task_id
+            pipe.xadd(key, {"data": raw}, trim_strategy=PureToken.MAXLEN, threshold=1)
+            if keep_ms is not None:
+                pipe.pexpire(key, keep_ms)
+            pipe.zadd(
+                self._results_set, {task_id: now_ms() + (keep_ms or _FAR_FUTURE_MS)}
+            )
 
     async def fail_task(
         self,
@@ -843,7 +922,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         ttl: timedelta | int | None = 300,
         child: str | None = None,
         args: tuple[Any, ...] | None = None,
-        reason: str = "failed",
+        aborted: bool = False,
         park: bool = True,
         fails_over: bool = False,
         unknown_child: bool = False,
@@ -853,12 +932,18 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         """
         now = now_ms()
         task_id = msg["task_id"]
+        exc_type = type(exc)
         data = {
             "f": fn_name,
             "ct": created_time,
             "et": int(msg["enqueue_time"]),
             "s": False,
-            "r": exc,
+            "a": aborted,
+            "r": {
+                "type": exc_type.__qualname__,
+                "module": exc_type.__module__,
+                "message": str(exc),
+            },
             "st": start_time or now,
             "ft": now,
             "t": tries,
@@ -866,27 +951,27 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         }
         raw = await self.serialize(data)
         previous = await self.serialize(args) if child and args is not None else None
-        self.counters[reason] += 1
+        self.counters["aborted" if aborted else "failed"] += 1
         # fallbacks handle the failure, so there's nothing to park
-        park = park and self.dlq_ttl != 0 and not fails_over
+        park = park and not aborted and self.dlq_ttl != 0 and not fails_over
 
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.delete([self._retry_key + task_id])
-            pipe.publish(self._channel_key + task_id, raw).route(self.queue_name)
-            pipe.srem(self._abort_key, [task_id])
             self._release_task(pipe, msg)
             keep = to_ms(ttl) if ttl is not None else None
             # parked results must last as long as their DLQ entry
             if park and keep is not None:
                 keep = None if self.dlq_ttl is None else max(keep, to_ms(self.dlq_ttl))
-            if keep != 0:
-                pipe.set(self._results_key + task_id, raw, px=keep)
-                pipe.zadd(self._results_set, {task_id: now + (keep or to_ms(1e11))})
+            self._store_result(pipe, task_id, raw, keep)
             keys = [self._task_key + task_id, self._previous_key + task_id]
             if park:
                 pipe.zadd(
                     self._dead_key + msg["priority"],
-                    {task_id: now + to_ms(self.dlq_ttl or 1e11)},
+                    {
+                        task_id: now + to_ms(self.dlq_ttl)
+                        if self.dlq_ttl
+                        else _FAR_FUTURE_MS
+                    },
                 )
                 for key in keys:
                     if self.dlq_ttl:
@@ -932,6 +1017,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         child: str | None,
         args: tuple[Any, ...] | None,
         fails_over: bool = False,
+        aborted: bool = False,
     ) -> None:
         """
         Cleanup for a task that executed successfully or will be retried.
@@ -939,8 +1025,28 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         task_id = msg["task_id"]
         stream_key = self._stream_key + msg["priority"]
         if finish:
-            if not success:
-                aborted = isinstance(return_value, StreaqCancelled)
+            result = previous = None
+            if success:
+                data = {
+                    "f": fn_name,
+                    "ct": created_time,
+                    "et": int(msg["enqueue_time"]),
+                    "s": success,
+                    "r": return_value,
+                    "st": start_time,
+                    "ft": finish_time,
+                    "t": tries,
+                    "w": self.id,
+                }
+                try:
+                    result = await self.serialize(data)
+                    if child:
+                        previous = await self.serialize((return_value,))
+                except StreaqError as exc:
+                    logger.exception(f"Failed to serialize result for task {task_id}!")
+                    return_value = exc
+                    result = None
+            if result is None:
                 return await self.fail_task(
                     msg,
                     return_value,
@@ -951,30 +1057,15 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                     ttl=ttl,
                     child=child,
                     args=args,
-                    reason="aborted" if aborted else "failed",
-                    park=not aborted,
+                    aborted=aborted,
                     fails_over=fails_over,
                 )
-            data = {
-                "f": fn_name,
-                "ct": created_time,
-                "et": int(msg["enqueue_time"]),
-                "s": success,
-                "r": return_value,
-                "st": start_time,
-                "ft": finish_time,
-                "t": tries,
-                "w": self.id,
-            }
-            result = await self.serialize(data)
 
             async with self.redis.pipeline(transaction=True) as pipe:
                 self._release_task(pipe, msg)
-                pipe.publish(self._channel_key + task_id, result).route(self.queue_name)
-                now = now_ms()
-                if ttl != 0:
-                    pipe.zadd(self._results_set, {task_id: now + to_ms(ttl or 1e11)})
-                    pipe.set(self._results_key + task_id, result, ex=ttl)
+                self._store_result(
+                    pipe, task_id, result, to_ms(ttl) if ttl is not None else None
+                )
                 pipe.delete(
                     [
                         self._task_key + task_id,
@@ -982,26 +1073,29 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         self._previous_key + task_id,
                     ]
                 )
-                pipe.srem(self._abort_key, [task_id])
                 self.counters["completed"] += 1
                 if not silent:
                     output = shorten(str(return_value), width=32)
                     logger.info(f"task {fn_name} ■ {task_id} ← {output}")
-                if child:
+                if child and previous is not None:
                     logger.info(f"↳ dependent {child} triggered")
-                    pipe.set(
-                        self._previous_key + child,
-                        await self.serialize((return_value,)),
-                    )
+                    pipe.set(self._previous_key + child, previous)
                     pipe.srem(self._depends_set, [child])
                     pipe.xadd(
                         stream_key,
-                        {"task_id": child, "enqueue_time": now, "success": 1},
+                        {"task_id": child, "enqueue_time": now_ms(), "success": 1},
                     )
         elif schedule:
             async with self.redis.pipeline(transaction=True) as pipe:
                 self._release_task(pipe, msg)
-                pipe.zadd(self._queue_key + msg["priority"], {task_id: schedule})
+                # An abort between leaving the cancel scope and this ZADD may time out.
+                # The next claim still sees the flag and skips execution.
+                Streaq(pipe).schedule_task(
+                    self._queue_key + msg["priority"],
+                    self._schedule_key,
+                    task_id,
+                    schedule,
+                )
         else:
             async with self.redis.pipeline(transaction=True) as pipe:
                 pipe.srem(self._running_set, [task_id])
@@ -1026,7 +1120,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         idle=self.idle_timeout,
                     )
 
-    async def run_task(self, msg: StreamMessage) -> None:
+    async def run_task(self, msg: StreamMessage, scope: CancelScope) -> None:
         """
         Execute the registered task, then store the result in Redis.
         """
@@ -1039,17 +1133,17 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 self._stream_key + msg["priority"],
                 self._running_set,
                 self._retry_key + task_id,
-                self._abort_key,
                 REDIS_GROUP,
                 self.id,
                 msg["message_id"],
                 task_id,
             )
-        if not (claimed := await _claimed):
+            _aborted = pipe.sismember(self._abort_key, task_id)
+        if not (task_try := await _claimed):
             logger.warning(f"task ↩ {task_id} reclaimed from worker {self.id}")
             self.counters["relinquished"] += 1
             return None
-        task_try, aborted = claimed
+        abort_requested = await _aborted
         raw, _previous = await payloads
         if not raw:
             logger.error(f"task † {task_id} expired")
@@ -1089,21 +1183,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                 fails_over=fails_over,
             )
 
-        if aborted:
-            if not task.silent:
-                logger.info(f"task {fn_name} ⊘ {task_id} aborted prior to run")
-            return await self.fail_task(
-                msg,
-                StreaqCancelled("Task aborted prior to run!"),
-                task_try,
-                data["t"],
-                fn_name=fn_name,
-                ttl=task.ttl,
-                child=child,
-                args=args,
-                reason="aborted",
-                park=False,
-            )
+        if abort_requested:
+            scope.cancel("Task aborted prior to run!")
         if task.max_tries and task_try > task.max_tries:
             if not task.silent:
                 logger.warning(
@@ -1157,21 +1238,25 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         task_context = task.build_context(task_id, task_try)
         kwargs = data["k"]
         start_time = now_ms()
+        aborted = False
         success, done, schedule = True, True, None
         # apply middlewares in reverse order
         wrapped = task.runner
         for middleware in reversed(self.middlewares):
             wrapped = middleware(wrapped)
         result: Any = None
-        original_deadline = math.inf
         self._running_tasks[msg["priority"]].add(msg["message_id"])
         token = _task_context.set(task_context)
+        timeout = to_seconds(task.timeout)
+        original_deadline = (
+            current_time() + timeout if timeout is not None else math.inf
+        )
+        scope.deadline = min(original_deadline, scope.deadline)
         if not task.silent:
             logger.info(f"task {task.fn_name} □ {task_id} → worker {self.id}")
         try:
-            with move_on_after(to_seconds(task.timeout), shield=True) as scope:
-                original_deadline = scope.deadline
-                self._cancel_scopes[task_id] = scope
+            with scope:
+                await checkpoint_if_cancelled()
                 result = await wrapped(*args, **kwargs)
         except StreaqRetry as e:
             success, done = False, False
@@ -1200,8 +1285,9 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # there are 3 reasons this could happen
             if scope.cancelled_caught:
                 # this was the result of an abort() call
-                if task_id not in self._cancel_scopes:
-                    result = StreaqCancelled("Task aborted by user!")
+                if task_id not in self._cancel_scopes or abort_requested:
+                    aborted = True
+                    result = StreaqError("Task aborted by user!")
                     success, done = False, True
                     if not task.silent:
                         logger.info(f"task {task.fn_name} ⊘ {task_id} aborted")
@@ -1232,7 +1318,6 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
                         )
                     success, done = False, False
         finally:
-            self._cancel_scopes.pop(task_id, None)
             _task_context.reset(token)
             try:
                 self._running_tasks[msg["priority"]].remove(msg["message_id"])
@@ -1247,6 +1332,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             await self.finish_task(
                 msg,
                 finish=done,
+                aborted=aborted,
                 schedule=schedule,
                 return_value=result,
                 start_time=start_time,
@@ -1317,13 +1403,16 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         enqueue_time: int,
         lib: Streaq | None = None,
     ) -> CommandRequest[None]:
+        lib = lib or self._lib
         task.priority = task.priority or self.priorities[-1]
         expire = to_ms(task.parent.expire or 0)
         if isinstance(task.schedule, str):
             score = self.next_run(task.schedule)
             pipe.set(self._cron_data_key + task.id, data)
             pipe.hset(self._cron_registry_key, {task.id: task.schedule})
-            pipe.zadd(self._cron_schedule_key, {task.id: score})
+            lib.schedule_task(
+                self._cron_schedule_key, self._schedule_key, task.id, score
+            )
         elif task.schedule is not None:
             score = datetime_ms(task.schedule)
         else:
@@ -1334,11 +1423,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         # relative to our clock, not Redis'
         elif expire:
             expire += score - enqueue_time
-        return (lib or self._lib).publish_task(
+        return lib.publish_task(
             self._stream_key + task.priority,
             self._queue_key + task.priority,
             self._task_key + task.id,
             self._results_key + task.id,
+            self._schedule_key,
             task.id,
             data,
             score,
@@ -1375,7 +1465,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         return sum([await c for c in commands])
 
     def _next_datetime(self, tab: str) -> datetime:
-        return CronTab(tab).next(now=datetime.now(self.tz), return_datetime=True)  # type: ignore
+        return next(CronSim(tab, datetime.now(self.tz)))
 
     def next_run(self, tab: str) -> int:
         """
@@ -1400,7 +1490,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             # set running tasks to fail after deadline
             deadline = current_time() + self.grace_period
             for _scope in self._cancel_scopes.values():
-                _scope.deadline = min(scope.deadline, deadline)
+                _scope.deadline = min(_scope.deadline, deadline)
             if self.grace_period and self._cancel_scopes:
                 logger.info(
                     f"waiting up to {self.grace_period}s for tasks to finish "
@@ -1449,17 +1539,17 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
 
         :return: wrapped result object
         """
-        result_key = self._results_key + task_id
         with fail_after(to_seconds(timeout)):
-            async with self.redis.pubsub(
-                channels=[self._channel_key + task_id],
-                ignore_subscribe_messages=True,
-                subscription_timeout=5,
-            ) as pubsub:
-                if not (raw := await self.redis.get(result_key)):
-                    msg = await anext(pubsub)
-                    raw = cast(str, msg["data"])
+            raw = await self._read_results([task_id], wait=True)
+        return await self._deserialize_result(task_id, raw[task_id])
+
+    async def _deserialize_result(
+        self, task_id: str, raw: str | bytes
+    ) -> TaskResult[Any]:
         data = await self.deserialize(raw)
+        result = data["r"]
+        if not data["s"]:
+            result = TaskFailed(result["module"], result["type"], result["message"])
         return TaskResult(
             task_id=task_id,
             fn_name=data["f"],
@@ -1470,7 +1560,8 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
             finish_time=data["ft"],
             tries=data["t"],
             worker_id=data["w"],
-            _result=data["r"],
+            _result=result,
+            _aborted=data.get("a", False),
         )
 
     async def abort_by_id(
@@ -1486,33 +1577,43 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
 
         :return: whether the task was aborted successfully
         """
-        # pubsub should be open when we call SADD or we might miss the message
-        async with self.redis.pubsub(
-            channels=[self._channel_key + task_id],
-            ignore_subscribe_messages=True,
-            subscription_timeout=5,
-        ) as pubsub:
-            # check for result, add to abort set
+        async with self.redis.pipeline(transaction=True) as pipe:
+            done = pipe.exists([self._results_key + task_id])
+            exists = pipe.exists([self._task_key + task_id])
+            running = pipe.sismember(self._running_set, task_id)
+            pipe.sadd(self._abort_key, [task_id])
+            now = now_ms()
+            # trim during sustained abort traffic, when the TTL keeps getting renewed
+            notification = pipe.xadd(
+                self._notify_key,
+                {"task_id": task_id},
+                trim_strategy=PureToken.MINID,
+                trim_operator=PureToken.APPROXIMATELY,
+                threshold=f"{now - self.idle_timeout}-0",
+            )
+            pipe.pexpire(self._notify_key, self.idle_timeout)
+            lib = Streaq(pipe)
+            for priority in self.priorities:
+                lib.schedule_task(
+                    self._queue_key + priority,
+                    self._schedule_key,
+                    task_id,
+                    now,
+                    update_only=1,
+                )
+
+        if await done or not (await exists or await running):
+            # task was not found
             async with self.redis.pipeline(transaction=True) as pipe:
-                val = pipe.get(self._results_key + task_id)
-                pipe.sadd(self._abort_key, [task_id])
-                now = now_ms()
-                for priority in self.priorities:
-                    pipe.zadd(
-                        self._queue_key + priority,
-                        {task_id: now},
-                        condition=PureToken.XX,
-                    )
-            if await val:
-                # task finished, don't leave a stale abort flag
-                await self.redis.srem(self._abort_key, [task_id])
-            else:
-                # wait for result if not available
-                with move_on_after(to_seconds(timeout)):
-                    msg = await anext(pubsub)
-                    data = await self.deserialize(msg["data"])
-                    return not data["s"] and isinstance(data["r"], StreaqCancelled)
+                pipe.srem(self._abort_key, [task_id])
+                notification_id = await notification
+                assert notification_id  # always present
+                pipe.xdel(self._notify_key, [notification_id])
             return False
+        with move_on_after(to_seconds(timeout)):
+            result = await self.result_by_id(task_id)
+            return result._aborted
+        return False
 
     async def info_by_id(self, task_id: str) -> TaskInfo | None:
         """
@@ -1753,7 +1854,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         for result in [await d for d in delayed]:
             task_ids_with_scores.extend(result)
 
-        # Sort by score (scheduled time) and apply limit
+        # sort by score (scheduled time) and apply limit
         task_ids_with_scores.sort(key=lambda x: x[1])
         task_ids_with_scores = task_ids_with_scores[:limit]
         ids = [str(t) for t, _ in task_ids_with_scores]
@@ -1766,7 +1867,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         limit: int = 100,
     ) -> list[TaskInfo]:
         priorities = [priority] if priority else self.priorities
-        # Collect queued task IDs from all priority streams
+        # collect queued task IDs from all priority streams
         async with self.redis.pipeline(transaction=True) as pipe:
             infos = [
                 pipe.xinfo_stream(self._stream_key + p, full=True, count=limit)
@@ -1776,14 +1877,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         for info in [await i for i in infos]:
             entries = info["entries"] or ()
             groups = cast(list[dict[str, Any]], info["groups"])
-            # Collect all pending entry IDs (claimed by consumers)
             pending_ids: set[str] = set()
             for group in groups:
                 for pending_entry in group["pending"]:
                     # pending_entry is [entry_id, consumer, idle_time, delivery_count]
                     if pending_entry:
                         pending_ids.add(str(pending_entry[0]))
-            # Queued = entries not in pending (not yet claimed)
             for entry in entries:
                 if entry.identifier not in pending_ids:
                     task_ids.append(str(entry.field_values["task_id"]))
@@ -1829,28 +1928,27 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
     async def _get_results_for_ids(
         self, task_ids: Sequence[str]
     ) -> list[TaskResult[Any]]:
-        if not task_ids:
-            return []
-        serialized = await self.redis.mget([self._results_key + t for t in task_ids])
-        results: list[TaskResult[Any]] = []
-        for task_id, raw in zip(task_ids, serialized):
-            if raw:
-                data = await self.deserialize(raw)
-                results.append(
-                    TaskResult(
-                        task_id=task_id,
-                        fn_name=data["f"],
-                        created_time=data["ct"],
-                        enqueue_time=data["et"],
-                        success=data["s"],
-                        start_time=data["st"],
-                        finish_time=data["ft"],
-                        tries=data["t"],
-                        worker_id=data["w"],
-                        _result=data["r"],
-                    )
-                )
-        return results
+        raw = await self._read_results(task_ids, wait=False)
+        return [
+            await self._deserialize_result(task_id, raw[task_id])
+            for task_id in task_ids
+            if task_id in raw
+        ]
+
+    async def _read_results(
+        self, task_ids: Sequence[str], *, wait: bool
+    ) -> dict[str, str | bytes]:
+        pending = {self._results_key + task_id: "0-0" for task_id in task_ids}
+        raw: dict[str, str | bytes] = {}
+        while pending:
+            entries = await self.redis.xread(pending, block=0 if wait else None)
+            for key, messages in (entries or {}).items():
+                task_id = key.removeprefix(self._results_key)
+                raw[task_id] = messages[0].field_values["data"]
+                del pending[key]
+            if not wait:
+                break
+        return raw
 
     async def serialize(self, data: Any) -> str | bytes:
         """
@@ -1888,9 +1986,7 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         self, tasks: Sequence[Task[Any, T]], timeout: timedelta | int | None = None
     ) -> list[TaskResult[T]]:
         """
-        Wait for all results of the given tasks, then return them aggregated. For many
-        results, this is more optimized than `Task.result()` as it uses a single
-        pub/sub connection instead of one connection per task.
+        Wait for all task results over one blocking Redis connection.
 
         :param tasks: collection of tasks to get results for
         :param timeout: amount of time to wait before raising a `TimeoutError`
@@ -1899,36 +1995,12 @@ class Worker(AsyncContextManagerMixin, Generic[C]):
         """
         if not tasks:
             return []
-        ids = list({t.id for t in tasks})
         with fail_after(to_seconds(timeout)):
-            # avoid creating N separate pubsub connections
-            async with self.redis.pubsub(
-                channels=[self._channel_key + i for i in ids],
-                ignore_subscribe_messages=True,
-                subscription_timeout=5,
-            ) as pubsub:
-                found = await self.redis.mget([self._results_key + i for i in ids])
-                raws = {i: raw for i, raw in zip(ids, found) if raw}
-                while len(raws) < len(ids):
-                    msg = await anext(pubsub)
-                    channel = msg["channel"].removeprefix(self._channel_key)  # type: ignore
-                    raws.setdefault(channel, msg["data"])  # type: ignore
-        datas = await gather(*[self.deserialize(raws[t.id]) for t in tasks])
-        return [
-            TaskResult(
-                task_id=t.id,
-                fn_name=d["f"],
-                created_time=d["ct"],
-                enqueue_time=d["et"],
-                success=d["s"],
-                start_time=d["st"],
-                finish_time=d["ft"],
-                tries=d["t"],
-                worker_id=d["w"],
-                _result=d["r"],
-            )
-            for t, d in zip(tasks, datas)
-        ]
+            raw = await self._read_results([t.id for t in tasks], wait=True)
+        results = await gather(
+            *[self._deserialize_result(t.id, raw[t.id]) for t in tasks]
+        )
+        return list(results)
 
 
 async def _map(

@@ -22,7 +22,7 @@ async def test_reclaim_idle_task(redis_url: str, task_id: str, queue_name: str):
 
 
 if __name__ == "__main__":
-    redis_url = sys.argv[1]
-    task_id = sys.argv[2]
-    queue_name = sys.argv[3]
-    run(test_reclaim_idle_task, redis_url, task_id, queue_name)
+    if len(sys.argv) == 3:
+        Worker(redis_url=sys.argv[1], queue_name=sys.argv[2], id="doomed").run_sync()
+    else:
+        run(test_reclaim_idle_task, sys.argv[1], sys.argv[2], sys.argv[3])

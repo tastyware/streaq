@@ -24,6 +24,7 @@ from streaq.types import (
     T,
     TaskContext,
     TaskData,
+    TaskFailed,
     TypedCoroutine,
 )
 from streaq.utils import asyncify, now_ms
@@ -85,7 +86,8 @@ class TaskResult(Generic[R_co]):
     finish_time: int
     tries: int
     worker_id: str
-    _result: R_co | BaseException
+    _result: R_co | TaskFailed
+    _aborted: bool = False
 
     @property
     def result(self) -> R_co:
@@ -97,13 +99,13 @@ class TaskResult(Generic[R_co]):
         return cast(R_co, self._result)
 
     @property
-    def exception(self) -> BaseException:
+    def exception(self) -> TaskFailed:
         if self.success:
             raise StreaqError(
                 "Can't access exception for a successful task, use TaskResult.result "
                 "instead!"
             )
-        return cast(BaseException, self._result)
+        return cast(TaskFailed, self._result)
 
 
 @dataclass(slots=True)
@@ -338,7 +340,7 @@ class Task(Generic[P, R_co]):
     async def _chain(self) -> Task[P, R_co]:
         now = now_ms()
         # iterate over chain
-        if self._after or self._triggers:
+        if self._after or self._triggers or isinstance(self.schedule, str):
             async with self.worker.redis.pipeline(transaction=False) as pipe:
                 await self._recurse(Streaq(pipe), pipe, now)
         else:

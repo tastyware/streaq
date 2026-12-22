@@ -46,7 +46,7 @@ The ``task`` decorator has several optional arguments that can be used to custom
 - ``retry_timeouts``: whether to retry the task if it times out; defaults to ``False``
 - ``silent``: whether to silence task logs; defaults to False
 - ``timeout``: amount of time to run the task before raising ``TimeoutError``; ``None`` means never timeout
-- ``ttl``: amount of time to store task result in Redis; defaults to 5 minutes. ``None`` means never delete results, ``0`` means never store results
+- ``ttl``: amount of time to store task result in Redis; defaults to 5 minutes. ``None`` means never delete results, ``0`` means never store results. (Note that a TTL of ``0`` means you will not be able to fetch results or confirm task abortion was successful!)
 
 For example:
 
@@ -167,7 +167,7 @@ The ``TaskResult`` object contains information about the task, such as start/end
 Task exceptions
 ---------------
 
-If an exception occurs while performing the task, the ``TaskResult.success`` flag will be set to ``False`` and the exception object will be available in the ``TaskResult.exception`` property:
+If an exception occurs while performing the task, the ``TaskResult.success`` flag will be set to ``False`` and a ``TaskFailed`` object with exception information will be available in the ``TaskResult.exception`` property:
 
 .. code-block:: python
 
@@ -176,23 +176,6 @@ If an exception occurs while performing the task, the ``TaskResult.success`` fla
 
         if not result.success:
             print(result.exception)
-
-.. important::
-
-    If you're using the default serializer (pickle), the exception object won't contain traceback information, since pickle doesn't natively support serializing traceback objects — this information will be lost during serialization and deserialization.
-
-    To keep the full traceback details for exceptions, you can use the `python-tblib <https://github.com/ionelmc/python-tblib>`_ package. This package makes it easy to serialize traceback objects with pickle. In most cases just two lines of code are needed to add this support:
-
-    .. code-block:: python
-
-        from tblib import pickling_support
-
-        # Declare your custom exceptions
-        class MyException(Exception): ...
-
-        # Finally, install tblib
-        pickling_support.install()
-
 
 Task context
 ------------
@@ -269,7 +252,7 @@ Tasks that are running or enqueued can be aborted manually:
    task = await sleeper.enqueue(3)
    await task.abort()
 
-Here, the result of the ``abort`` call will be a boolean representing whether the task was successfully cancelled.
+``abort`` returns ``True`` if the worker confirms cancellation before the timeout. With ``timeout=0``, it requests cancellation and returns ``False`` without waiting for confirmation.
 
 Cron jobs
 ---------

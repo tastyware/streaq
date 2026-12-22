@@ -63,6 +63,10 @@ If desired, you can use a custom serializing scheme for speed or security reason
 
    worker = Worker(serializer=json.dumps, deserializer=json.loads)
 
+.. note::
+
+   Custom serializers must support task arguments, return values, and streaQ metadata (dictionaries containing primitive values). **The serializer does not need to support exceptions.**
+
 Signature validation before deserialization
 -------------------------------------------
 

@@ -218,9 +218,10 @@ async def abort_task(
     task_id: str,
     redirect: bool = True,
 ) -> None:
-    if not await worker.abort_by_id(task_id, timeout=3):
+    if not await worker.abort_by_id(task_id):
         raise HTTPException(
-            status_code=fast_status.HTTP_409_CONFLICT, detail="Task not aborted!"
+            status_code=fast_status.HTTP_409_CONFLICT,
+            detail="Couldn't confirm abortion!",
         )
     if redirect:
         response.headers["HX-Redirect"] = request.url_for("get_tasks").path
